@@ -10,8 +10,8 @@
 // `//@@` doc comments from upstream are stripped for brevity; nothing on the
 // wire changes.
 //
-// This is the MVP subset only — it intentionally omits the ModelConfig, model
-// load/unload, statistics, shared-memory, trace and log RPCs, and the
+// This is the MVP subset only — it intentionally omits the ModelConfig,
+// statistics, shared-memory, trace and log RPCs, and the
 // `import "model_config.proto"` they require. Add them back from upstream as
 // parity work proceeds (see README "Triton compatibility").
 
@@ -45,6 +45,8 @@ service GRPCInferenceService
 
   // Get the index of model repository contents.
   rpc RepositoryIndex(RepositoryIndexRequest) returns (RepositoryIndexResponse) {}
+  rpc RepositoryModelLoad(RepositoryModelLoadRequest) returns (RepositoryModelLoadResponse) {}
+  rpc RepositoryModelUnload(RepositoryModelUnloadRequest) returns (RepositoryModelUnloadResponse) {}
 }
 
 message ServerLiveRequest {}
@@ -211,3 +213,26 @@ message RepositoryIndexResponse
   // An index entry for each model.
   repeated ModelIndex models = 1;
 }
+
+message ModelRepositoryParameter {
+  oneof parameter_choice {
+    bool bool_param = 1;
+    int64 int64_param = 2;
+    string string_param = 3;
+    bytes bytes_param = 4;
+  }
+}
+
+message RepositoryModelLoadRequest {
+  string repository_name = 1;
+  string model_name = 2;
+  map<string, ModelRepositoryParameter> parameters = 3;
+}
+message RepositoryModelLoadResponse {}
+
+message RepositoryModelUnloadRequest {
+  string repository_name = 1;
+  string model_name = 2;
+  map<string, ModelRepositoryParameter> parameters = 3;
+}
+message RepositoryModelUnloadResponse {}

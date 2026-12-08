@@ -12,6 +12,7 @@ tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "sync", "net
 # in as tonic's router, so this adds only its HTTP/1 server features.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serde_yaml = "0.9"
 # Link-time backend registry: each backend `submit!`s itself so the core never
 # enumerates them (no central enum or match). See `backend::registry`.

@@ -43,6 +43,7 @@ nav:
   - Backends: backends.md
   - Contract: model-contract.md
   - KServe v2: triton.md
+  - Runtime model loading: runtime-model-loading.md
   - Metrics: metrics.md
   - Building: building.md
   - AI Code: ai-code-policy.md
