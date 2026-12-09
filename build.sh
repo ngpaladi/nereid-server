@@ -48,6 +48,7 @@ DO_RUN=0                       # run the server after building
 declare -a EXTRA_CARGO_ARGS=() # passthrough args after `--`
 declare -a FEATURES=()         # extra cargo features added on top of the selection
 BACKENDS=""                    # exact backend set (implies --no-default-features)
+METRICS=1                      # compile in Prometheus metrics (the `metrics` feature)
 
 # libtorch source resolution
 LIBTORCH_VERSION="2.5.1"       # the version tch 0.18.x links against
@@ -109,6 +110,9 @@ Backend selection (build only the backends you want):
   --cpp               Add the C++ subprocess backend (compiles a model's
                         main.cpp at startup; needs a C++ compiler at runtime).
   --features <list>   Add an arbitrary comma-separated cargo feature list.
+  --no-metrics        Build without Prometheus metrics: no /metrics route, and
+                        the request accounting compiles to nothing. Metrics
+                        are otherwise always built, with or without --backends.
   # With no --backends, the default torch+python backends stay on and --onnx /
   # --tensorflow add to them. bundled builds bundle whichever runtimes are linked.
   #
@@ -160,6 +164,7 @@ while [[ $# -gt 0 ]]; do
     --cpp)              FEATURES+=("cpp"); shift ;;
     --features)         FEATURES+=("${2:?--features needs a value}"); shift 2 ;;
     --features=*)       FEATURES+=("${1#*=}"); shift ;;
+    --no-metrics)       METRICS=0; shift ;;
     --release)          PROFILE="release"; shift ;;
     --debug)            PROFILE="debug"; shift ;;
     --device)           DEVICE="${2:?--device needs a value}"; shift 2 ;;
@@ -373,12 +378,20 @@ declare -a CARGO_ARGS=(build)
 [[ "$PROFILE" == "release" ]] && CARGO_ARGS+=(--release)
 [[ -n "$JOBS" ]] && CARGO_ARGS+=(-j "$JOBS")
 
+# `metrics` is a default cargo feature, so it is lost whenever the defaults are
+# turned off. Turning it off means turning the defaults off and naming the
+# default backends again; keeping it under --backends means naming it.
+if [[ $METRICS -eq 0 && -z "$BACKENDS" ]]; then
+  BACKENDS="torch,python"
+fi
+
 declare -a SELECTED=()
 if [[ -n "$BACKENDS" ]]; then
   IFS=',' read -r -a explicit <<< "$BACKENDS"
   SELECTED+=("${explicit[@]}")
 fi
 SELECTED+=("${FEATURES[@]}")
+[[ $METRICS -eq 1 && -n "$BACKENDS" ]] && SELECTED+=("metrics")
 
 # Is the torch (.pt / libtorch) backend part of this build? It's on by default
 # unless an explicit --backends set omits it.
@@ -406,6 +419,7 @@ fi
 log "Building nereid-server (profile=$PROFILE, device=$DEVICE, link=$LINK_MODE)"
 [[ -n "$BACKENDS" ]] && log "Backends: $BACKENDS${FEATURES[*]:+ (+ ${FEATURES[*]})}"
 [[ ${#FEATURES[@]} -gt 0 ]] && log "Features: ${FEATURES[*]}"
+[[ $METRICS -eq 0 ]] && log "Prometheus metrics: disabled (--no-metrics)"
 [[ ${#BUILD_ENV[@]} -gt 0 ]] && log "Build env: ${BUILD_ENV[*]}"
 
 ( cd "$REPO_ROOT" && env "${BUILD_ENV[@]}" cargo "${CARGO_ARGS[@]}" )
