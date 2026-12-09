@@ -111,6 +111,11 @@ OR
 - `model_inference.textproto` (for Rust `.pt` inference models)
 - `.pt` model
 
+A folder from a Triton model repository — `config.pbtxt` plus numbered version directories
+(`1/model.onnx`, ...) and no `model_inference.textproto` — is also served as it stands, for the
+ONNX, TorchScript and TensorFlow SavedModel platforms. See
+[Model repository layouts](docs/model-repository.md).
+
 By default the backend is auto-detected: a Python model by `main.py` + `requirements.txt`,
 a Rust model by `model_inference.textproto` + a `.pt` file. If a folder matches both or
 neither, auto-detection fails at startup. To ship files for both backends in one folder

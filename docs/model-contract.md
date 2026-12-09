@@ -1,6 +1,10 @@
 # Model contract
 
-Every model is a folder under `<server.ml_backends_path>/<model_name>/`. What files the folder must
+Every model is a folder under `<server.ml_backends_path>/<model_name>/`. This page describes
+nereid's own folder layout; a folder taken from a Triton model repository (`config.pbtxt` and
+numbered version directories) is served too, see [Model repository layouts](model-repository.md).
+
+In nereid's layout, what files the folder must
 contain depends on the backend — the **Model folder** column of the
 [backends table](backends.md) is the canonical list, so it isn't repeated here.
 

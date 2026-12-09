@@ -42,6 +42,7 @@ nav:
   - Architecture: architecture.md
   - Backends: backends.md
   - Contract: model-contract.md
+  - Repository layouts: model-repository.md
   - KServe v2: triton.md
   - Runtime model loading: runtime-model-loading.md
   - Metrics: metrics.md

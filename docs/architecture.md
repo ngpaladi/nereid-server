@@ -24,8 +24,10 @@ endpoints for Kubernetes probes (see [KServe v2](triton.md#http-health-endpoints
 At startup the server reads `nereid.yaml` and builds a `ModelManager` that owns every configured
 model. For each one it:
 
-1. Resolves the model folder under `server.ml_backends_path`.
-2. Works out the backend from what's in the folder, or honors an explicit `backend:` in the config
+1. Resolves the model folder under `server.ml_backends_path`, and which
+   [layout](model-repository.md) it uses: nereid's own or Triton's.
+2. Works out the backend from what's in the folder (or from `config.pbtxt` in a Triton-layout
+   folder), or honors an explicit `backend:` in the config
    (see [Backends](backends.md)).
 3. Reads the model's contract, then hands the folder and the parsed contract to that backend to
    load — creating a virtualenv, loading a `.pt` into libtorch, opening an ONNX Runtime session.
