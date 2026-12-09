@@ -32,7 +32,7 @@ impl PythonBackend {
                 model_cfg.name
             )));
         }
-        let contract = Contract::parse(model_dir)?;
+        let contract = crate::configuration::contract::parse(model_dir)?;
         if contract.outputs.is_empty() {
             return Err(Status::failed_precondition(format!(
                 "Python model '{}' must declare output_shape in model_inference.textproto (every reply is a typed tensor)",

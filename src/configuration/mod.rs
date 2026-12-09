@@ -1,10 +1,12 @@
 //! Everything nereid reads to decide what to serve and how: the server YAML
-//! (`nereid.yaml`) here, the on-disk model repository is read by its submodules.
+//! (`nereid.yaml`) here, and a model's tensor contract in [`contract`].
 //!
 //! The server/model config types are backend-agnostic (device resolution and
 //! any backend-specific handling live in the `backend` modules); this module
 //! enforces the basic checks (required fields, non-empty names, unique model
 //! names, and positive queue capacity).
+
+pub mod contract;
 
 use std::collections::HashSet;
 use std::fs;

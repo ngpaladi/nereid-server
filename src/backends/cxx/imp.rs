@@ -23,7 +23,7 @@ impl CxxBackend {
         model_dir: &Path,
         model_cfg: &ModelConfig,
     ) -> Result<(Box<dyn Backend>, Contract), Status> {
-        let contract = Contract::parse(model_dir)?;
+        let contract = crate::configuration::contract::parse(model_dir)?;
         if !contract.has_input() {
             return Err(Status::failed_precondition(format!(
                 "C++ model '{}' must declare input_shape in model_inference.textproto",
