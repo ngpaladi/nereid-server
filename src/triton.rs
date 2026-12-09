@@ -743,6 +743,7 @@ mod triton_e2e_tests {
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: model_name.to_string(),
@@ -842,6 +843,83 @@ mod triton_e2e_tests {
             vec![expected_bytes],
             "raw output bytes must match direct forward pass byte-for-byte"
         );
+    }
+
+    /// A Triton-style repository — `config.pbtxt` plus numbered version
+    /// directories, no `model_inference.textproto` — is served as it stands:
+    /// the contract comes from `config.pbtxt`, the backend from its `platform`,
+    /// and the weights from the latest version directory.
+    #[tokio::test]
+    async fn triton_layout_model_is_served_from_its_latest_version() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos();
+        let repository = std::env::temp_dir().join(format!("nereid-triton-layout-{nanos}"));
+        let model_dir = repository.join("mlp");
+        std::fs::create_dir_all(model_dir.join("2")).expect("create version 2");
+        std::fs::create_dir_all(model_dir.join("1")).expect("create version 1");
+        // Version 2 holds the real weights; version 1 would fail to load, so a
+        // passing request proves the latest version is the one served.
+        let weights = fixtures_dir().join("model3").join("mlp.pt");
+        std::fs::copy(&weights, model_dir.join("2").join("model.pt")).expect("copy weights");
+        std::fs::write(model_dir.join("1").join("model.pt"), b"not a model").expect("write v1");
+        std::fs::write(
+            model_dir.join("config.pbtxt"),
+            r#"
+name: "mlp"
+platform: "pytorch_libtorch"
+max_batch_size: 10
+input [ { name: "INPUT__0" data_type: TYPE_FP32 dims: [ 16 ] } ]
+output [ { name: "OUTPUT__0" data_type: TYPE_FP32 dims: [ -1 ] } ]
+instance_group [ { count: 1 kind: KIND_CPU } ]
+"#,
+        )
+        .expect("write config.pbtxt");
+
+        let input_values: Vec<f32> = (0..16).map(|v| v as f32).collect();
+        let (expected_shape, expected_bytes) =
+            direct_forward_f32(&weights, &input_values, &[1, 16]);
+
+        let addr = spawn_triton_server_at(repository.clone(), "mlp").await;
+        let mut client = connect(addr).await;
+
+        let metadata = client
+            .model_metadata(ModelMetadataRequest {
+                name: "mlp".to_string(),
+                version: String::new(),
+            })
+            .await
+            .expect("metadata should succeed")
+            .into_inner();
+        assert_eq!(metadata.inputs[0].name, "INPUT__0");
+        assert_eq!(metadata.inputs[0].shape, vec![-1, 16]);
+        assert_eq!(metadata.outputs[0].name, "OUTPUT__0");
+
+        let response = client
+            .model_infer(ModelInferRequest {
+                model_name: "mlp".to_string(),
+                model_version: String::new(),
+                id: String::new(),
+                parameters: Default::default(),
+                inputs: vec![InferInputTensor {
+                    name: "INPUT__0".to_string(),
+                    datatype: FP32.to_string(),
+                    shape: vec![1, 16],
+                    parameters: Default::default(),
+                    contents: None,
+                }],
+                outputs: Vec::new(),
+                raw_input_contents: vec![f32_le_bytes(&input_values)],
+            })
+            .await
+            .expect("model_infer should succeed")
+            .into_inner();
+        assert_eq!(response.outputs[0].name, "OUTPUT__0");
+        assert_eq!(response.outputs[0].shape, expected_shape);
+        assert_eq!(response.raw_output_contents, vec![expected_bytes]);
+
+        let _ = std::fs::remove_dir_all(&repository);
     }
 
     /// Typed `fp32_contents` is accepted as an alternative to raw bytes and
@@ -958,6 +1036,7 @@ mod triton_e2e_tests {
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: ["multi", "model3"]
                 .map(|name| ModelConfig {
@@ -1239,6 +1318,7 @@ mod triton_e2e_tests {
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: "cxxadd".to_string(),
@@ -1388,6 +1468,7 @@ mod triton_e2e_tests {
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: "onnxadd".to_string(),

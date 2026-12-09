@@ -223,6 +223,7 @@ mod tests {
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: "model3".to_string(),

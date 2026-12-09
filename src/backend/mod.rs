@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 use tonic::Status;
 
 use crate::configuration::{
-    ModelConfig, ModelSettings, ServerConfig, load_server_config, validate_capacity,
+    ModelConfig, ModelSettings, ServerConfig, load_server_config, repository, validate_capacity,
 };
 use crate::metrics::{ComputeTimes, InferenceMetrics, PendingSlot, RequestTimer};
 use crate::proto::{CheckpointResponse, TensorChunk};
@@ -186,6 +186,7 @@ fn model_names_are_single_components() {
 fn prepare_model(
     ml_backends_dir: &Path,
     model_cfg: &ModelConfig,
+    config_name: Option<&str>,
     metrics: &InferenceMetrics,
 ) -> Result<ModelEntry, Status> {
     validate_name(&model_cfg.name)?;
@@ -217,13 +218,26 @@ fn prepare_model(
         )));
     }
 
-    let registration = detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
-    let contract = crate::configuration::contract::parse(&model_dir)?;
-    let backend = (registration.load)(&model_dir, model_cfg, &contract)?;
-    model_log(&format!(
-        "loaded model={} backend={} version={}",
-        model_cfg.name, registration.name, registration.version
-    ));
+    let resolved = repository::resolve(&model_dir, &model_cfg.name, config_name)?;
+    let registration = match (model_cfg.backend.as_deref(), resolved.backend) {
+        // A Triton-layout model names its backend in config.pbtxt, and its
+        // files are not where the folder signatures look, so the backend is
+        // taken by name (an explicit `backend:` in nereid.yaml still wins).
+        (declared, Some(named)) => registration_named(declared.unwrap_or(named), &model_cfg.name)?,
+        (declared, None) => detect_backend(&model_dir, &model_cfg.name, declared)?,
+    };
+    let contract = resolved.contract;
+    let backend = (registration.load)(&resolved.load_dir, model_cfg, &contract)?;
+    model_log(&match resolved.version {
+        Some(version) => format!(
+            "loaded model={} backend={} version={} model_version={version}",
+            model_cfg.name, registration.name, registration.version
+        ),
+        None => format!(
+            "loaded model={} backend={} version={}",
+            model_cfg.name, registration.name, registration.version
+        ),
+    });
 
     Ok(ModelEntry {
         config: model_cfg.clone(),
@@ -254,7 +268,12 @@ impl ModelManager {
         let mut model_names = Vec::with_capacity(config.models.len());
         let mut entries = HashMap::with_capacity(config.models.len());
         for model_cfg in &config.models {
-            let entry = prepare_model(&ml_backends_dir, model_cfg, &metrics)?;
+            let entry = prepare_model(
+                &ml_backends_dir,
+                model_cfg,
+                config.server.model_config_name.as_deref(),
+                &metrics,
+            )?;
             model_names.push(model_cfg.name.clone());
             entries.insert(model_cfg.name.clone(), Arc::new(entry));
         }
@@ -315,7 +334,12 @@ impl ModelManager {
                 .find(|m| m.name == name)
                 .unwrap_or_else(|| config.server.default_model(name.clone()));
             settings.apply(&mut model);
-            let entry = prepare_model(&manager.root, &model, &manager.metrics)?;
+            let entry = prepare_model(
+                &manager.root,
+                &model,
+                config.server.model_config_name.as_deref(),
+                &manager.metrics,
+            )?;
             let mut active = manager.active.write().unwrap();
             active.entries.insert(name.clone(), Arc::new(entry));
             active.model_names.push(name);
@@ -746,6 +770,23 @@ pub(crate) fn dir_has_ext(model_dir: &Path, ext: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The backend registered under `declared` (its name or an alias).
+fn registration_named(
+    declared: &str,
+    model_name: &str,
+) -> Result<&'static BackendRegistration, Status> {
+    registrations()
+        .find(|r| r.name == declared || r.aliases.contains(&declared))
+        .ok_or_else(|| {
+            let known: Vec<&str> = registrations().map(|r| r.name).collect();
+            Status::failed_precondition(format!(
+                "model '{model_name}' declares unknown backend \"{declared}\"; \
+                 known backends: {}",
+                known.join(", ")
+            ))
+        })
+}
+
 /// Pick the backend for a model: the explicitly-declared one, else the single
 /// auto-detected match. Consults only the registry, so it never names a specific
 /// backend — new backends slot in by registering.
@@ -755,16 +796,7 @@ fn detect_backend(
     declared: Option<&str>,
 ) -> Result<&'static BackendRegistration, Status> {
     if let Some(declared) = declared {
-        let registration = registrations()
-            .find(|r| r.name == declared || r.aliases.contains(&declared))
-            .ok_or_else(|| {
-                let known: Vec<&str> = registrations().map(|r| r.name).collect();
-                Status::failed_precondition(format!(
-                    "model '{model_name}' declares unknown backend \"{declared}\"; \
-                 known backends: {}",
-                    known.join(", ")
-                ))
-            })?;
+        let registration = registration_named(declared, model_name)?;
         if registration.auto_detect && !(registration.detect)(model_dir) {
             return Err(Status::failed_precondition(format!(
                 "model '{model_name}' declares backend \"{declared}\" but its folder is not {}",

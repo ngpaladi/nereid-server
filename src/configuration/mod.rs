@@ -7,6 +7,8 @@
 //! names, and positive queue capacity).
 
 pub mod contract;
+pub mod pbtxt;
+pub mod repository;
 
 use std::collections::HashSet;
 use std::fs;
@@ -107,6 +109,11 @@ pub struct ServerSection {
     /// `bind_addr` because that one speaks gRPC.
     #[serde(default)]
     pub http_addr: Option<String>,
+    /// Triton's `--model-config-name`: a Triton-layout model that has a
+    /// `configs/<name>.pbtxt` uses it instead of its `config.pbtxt`. Models
+    /// without that file, and nereid-layout models, are unaffected.
+    #[serde(default)]
+    pub model_config_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -235,6 +242,16 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
         }
     }
 
+    if let Some(name) = &config.server.model_config_name
+        && (name.trim().is_empty() || name.contains(['/', '\\']) || name.starts_with('.'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "server.model_config_name must be a plain file stem (configs/<name>.pbtxt)",
+        )
+        .into());
+    }
+
     if let Some(capacity) = config.server.model_defaults.queue_capacity {
         validate_capacity(capacity)?;
     }
@@ -333,6 +350,20 @@ models:
             config.server.http_addr.is_none(),
             "HTTP is off unless configured"
         );
+    }
+
+    #[test]
+    fn model_config_name_must_be_a_file_stem() {
+        let with = |name: &str| {
+            parse_config(&format!(
+                "server: {{bind_addr: 'localhost:1', ml_backends_path: ., model_config_name: '{name}'}}\nmodels: [{{name: a}}]"
+            ))
+            .expect("config should parse")
+        };
+        validate_server_config(&with("gpu")).expect("a plain name is accepted");
+        for bad in ["", " ", "../x", "a/b", ".hidden"] {
+            assert!(validate_server_config(&with(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
