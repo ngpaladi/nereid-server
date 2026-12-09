@@ -358,11 +358,37 @@ impl RequestTimer {
     /// ([`Self::take_pending`]); releasing it here too only backstops a caller
     /// that never took it.
     pub fn executed(&mut self, queue: Duration, compute: ComputeTimes, batch: u64) {
+        self.record_execution(queue, compute, batch, 1);
+    }
+
+    /// The backend ran this request together with others, as one dynamically
+    /// formed batch. Like [`Self::executed`] — `compute` is the whole batch's,
+    /// `batch` this request's own size — except that only the request for
+    /// which `counts_execution` is set counts the model execution, so
+    /// `nv_inference_exec_count` rises by one per batch, not per request.
+    #[cfg(feature = "dynamic-batching")]
+    pub fn executed_in_batch(
+        &mut self,
+        queue: Duration,
+        compute: ComputeTimes,
+        batch: u64,
+        counts_execution: bool,
+    ) {
+        self.record_execution(queue, compute, batch, u64::from(counts_execution));
+    }
+
+    fn record_execution(
+        &mut self,
+        queue: Duration,
+        compute: ComputeTimes,
+        batch: u64,
+        executions: u64,
+    ) {
         self.queue_us += micros(queue);
         self.input_us += micros(compute.input);
         self.infer_us += micros(compute.infer);
         self.output_us += micros(compute.output);
-        self.executions += 1;
+        self.executions += executions;
         self.inferences += batch.max(1);
         self.clear_pending();
     }
@@ -639,6 +665,36 @@ mod tests {
                 Some(0)
             );
         }
+    }
+
+    /// Three requests served by one dynamically formed batch: three successes
+    /// and their inferences, but a single model execution.
+    #[cfg(feature = "dynamic-batching")]
+    #[test]
+    fn a_shared_batch_counts_one_execution() {
+        let metrics = InferenceMetrics::new(["model3"]);
+        for (index, size) in [2u64, 1, 3].into_iter().enumerate() {
+            let mut timer = metrics.begin("model3").expect("registered model");
+            let compute = ComputeTimes {
+                infer: Duration::from_micros(100),
+                ..ComputeTimes::default()
+            };
+            timer.executed_in_batch(Duration::ZERO, compute, size, index == 0);
+            timer.succeed();
+        }
+        let text = metrics.render();
+        assert_eq!(series(&text, "nv_inference_request_success", M3), Some(3));
+        assert_eq!(series(&text, "nv_inference_count", M3), Some(6));
+        assert_eq!(series(&text, "nv_inference_exec_count", M3), Some(1));
+        assert_eq!(
+            series(&text, "nv_inference_compute_infer_duration_us", M3),
+            Some(300),
+            "each request carries the batch's compute time"
+        );
+        assert_eq!(
+            series(&text, "nv_inference_pending_request_count", M3),
+            Some(0)
+        );
     }
 
     #[test]

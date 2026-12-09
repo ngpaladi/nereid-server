@@ -4,6 +4,8 @@
 //! backend-agnostic and talks only to this module — there is no `match` on
 //! backend kinds outside `load`/detection.
 
+#[cfg(feature = "dynamic-batching")]
+mod batching;
 pub mod contract;
 
 // Shared tensor helpers for the in-process native backends. `pub(crate)` so the
@@ -135,6 +137,9 @@ pub struct ModelEntry {
     backend: Arc<dyn Backend>,
     pub contract: Contract,
     permits: Arc<Semaphore>,
+    /// The model's dynamic batching queue, when its requests are batched.
+    #[cfg(feature = "dynamic-batching")]
+    batcher: Option<batching::Batcher>,
 }
 
 pub struct ModelManager {
@@ -224,12 +229,26 @@ fn prepare_model(
         model_cfg.name, registration.name, registration.version
     ));
 
+    let backend: Arc<dyn Backend> = Arc::from(backend);
+    #[cfg(feature = "dynamic-batching")]
+    let batcher = batching::Batcher::for_model(&backend, &contract, &model_cfg.dynamic_batching);
+    #[cfg(not(feature = "dynamic-batching"))]
+    if model_cfg.dynamic_batching.enabled {
+        model_log(&format!(
+            "dynamic batching is enabled for model={} but this server was built without it; \
+             requests run unbatched",
+            model_cfg.name
+        ));
+    }
+
     Ok(ModelEntry {
         config: model_cfg.clone(),
         metrics: metrics.register(&model_cfg.name),
-        backend: Arc::from(backend),
+        backend,
         contract,
         permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
+        #[cfg(feature = "dynamic-batching")]
+        batcher,
     })
 }
 
@@ -416,7 +435,9 @@ impl ModelEntry {
     /// Run one inference. Inputs must already be validated and in the model's
     /// declared input order. Bounds in-flight requests by the model's
     /// `queue_capacity` (full -> `ResourceExhausted`) and runs the blocking
-    /// backend off the async runtime. Releases `timer`'s pending slot when a
+    /// backend off the async runtime — directly, or, for a model with dynamic
+    /// batching, as part of a batch formed with other queued requests (see
+    /// `batching`). Releases `timer`'s pending slot when a
     /// worker picks the request up, and records the queue wait, the backend's
     /// compute phases, and the batch size on it; the caller still ends the
     /// timer with the request's overall outcome.
@@ -432,16 +453,8 @@ impl ModelEntry {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("model queue full, retry later"))?;
         let batch = inference_count(&self.contract, &inputs);
-        let backend = self.backend.clone();
         let name = model_name.to_string();
-        let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
-        let result = match execution {
-            Ok(execution) => {
-                timer.executed(execution.queued, execution.compute, batch);
-                execution.result
-            }
-            Err(status) => Err(status),
-        };
+        let result = self.execute(inputs, batch, permit, timer).await;
         match &result {
             Ok(_) => model_log(&format!("job completed model={name}")),
             Err(status) => {
@@ -453,6 +466,36 @@ impl ModelEntry {
             }
         }
         result
+    }
+
+    /// Run the backend for one admitted request and record the execution on
+    /// `timer`: through the model's batching queue when it has one, else as a
+    /// call of its own.
+    async fn execute(
+        &self,
+        inputs: Vec<Tensor>,
+        batch: u64,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        timer: &mut RequestTimer,
+    ) -> Result<Vec<Tensor>, Status> {
+        #[cfg(feature = "dynamic-batching")]
+        if let Some(batcher) = &self.batcher {
+            let outcome = batcher
+                .submit(inputs, batch, timer.take_pending(), permit)
+                .await
+                .map_err(|_| Status::internal("inference task failed: its batch did not finish"))?;
+            timer.executed_in_batch(
+                outcome.queued,
+                outcome.compute,
+                batch,
+                outcome.counts_execution,
+            );
+            return outcome.result;
+        }
+        let backend = self.backend.clone();
+        let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await?;
+        timer.executed(execution.queued, execution.compute, batch);
+        execution.result
     }
 
     /// The backend's `Checkpoint` stream. Backends may provide a richer stream
