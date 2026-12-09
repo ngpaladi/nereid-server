@@ -27,6 +27,8 @@ ones you want.
   `model_inference.textproto` says, the batching rules, and the subprocess tensor contract.
 - **[KServe v2 compatibility](triton.md)** — how nereid speaks KServe v2 on the wire, which RPCs
   are implemented, and how to check that for yourself.
+- **[Dynamic batching](dynamic-batching.md)** — combining queued requests into one model
+  execution, and how to configure it for the server and per model.
 - **[Prometheus metrics](metrics.md)** — Triton's inference request metrics, served on `/metrics`,
   and what each one measures in nereid.
 - **[Building & running](building.md)** — `build.sh`, the libtorch dependency, linking modes, HPC

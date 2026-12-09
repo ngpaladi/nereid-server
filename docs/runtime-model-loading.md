@@ -40,7 +40,7 @@ Repeat the ready-index call. Only `pyaddint` should remain. An unfiltered index 
 
 ## Parameters, errors and retries
 
-HTTP load accepts an empty body, `{}`, or a body such as `{"parameters":{"device":"cpu","queue_capacity":4}}`. For gRPC, use `string_param` for device and `int64_param` for capacity. Leave `repository_name` empty or use the configured repository name. Unload accepts no overrides.
+HTTP load accepts an empty body, `{}`, or a body such as `{"parameters":{"device":"cpu","queue_capacity":4}}`. For gRPC, use `string_param` for device and `int64_param` for capacity. [Dynamic batching](dynamic-batching.md#changing-it-at-runtime) takes three more parameters: `dynamic_batching` (a JSON boolean; `bool_param` in gRPC), `max_queue_delay_ms` and `max_batch_size` (integers; `int64_param`). Leave `repository_name` empty or use the configured repository name. Unload accepts no overrides.
 
 | HTTP | gRPC | Operator action |
 |---|---|---|

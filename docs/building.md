@@ -81,6 +81,27 @@ NEREID_BACKENDS="!torch" ./build.sh          # everything discovered except torc
 `*` matches any run of characters and a leading `!` excludes; unset means everything that was
 discovered. [Backends](backends.md#adding-your-own-backend) has the details.
 
+### Building without dynamic batching
+
+[Dynamic batching](dynamic-batching.md) is a Cargo feature, `dynamic-batching`, on by default
+(and still off for every model until it is enabled in `nereid.yaml`). To build a server without
+it — for testing or profiling the unbatched path:
+
+```bash
+./build.sh --no-dynamic-batching
+cargo build --no-default-features --features torch,python   # the same, via cargo
+```
+
+Such a server accepts `dynamic_batching` settings and ignores them.
+
+`dynamic-batching` is one of Cargo's *default* features, like the `torch` and `python` backends,
+so `--no-default-features` turns it off along with them. `build.sh --backends <csv>` adds it back
+for you unless you pass `--no-dynamic-batching`; when driving `cargo` directly, name it yourself:
+
+```bash
+cargo build --no-default-features --features onnx,dynamic-batching   # ONNX only, with batching
+```
+
 ### HPC & managed environments
 
 ```bash

@@ -52,7 +52,7 @@ been called is visibly idle rather than missing.
 | `nv_inference_request_success` | counter | Successful requests. A batched request counts once. |
 | `nv_inference_request_failure` | counter | Failed requests, with a `reason` label (below). |
 | `nv_inference_count` | counter | Inferences performed: a request with batch size *n* adds *n*. |
-| `nv_inference_exec_count` | counter | Backend executions. nereid runs one execution per request, so this tracks `request_success`; the ratio `count / exec_count` is the average batch size. |
+| `nv_inference_exec_count` | counter | Backend executions. Without [dynamic batching](dynamic-batching.md) nereid runs one execution per request, so this tracks `request_success`; with it, the requests combined into a batch share one execution. Either way the ratio `count / exec_count` is the average executed batch size. |
 | `nv_inference_pending_request_count` | gauge | Requests accepted for a model but not yet executing. |
 
 The `reason` label on `nv_inference_request_failure` takes Triton's four values:

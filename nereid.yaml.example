@@ -11,6 +11,16 @@ server:
   # This folder must exist in the project root and contain all ML model folders.
   ml_backends_path: "ml-backends"
 
+  # Optional defaults for every model: device, queue_capacity and
+  # dynamic_batching. A model's own entry overrides them field by field.
+  # Dynamic batching combines requests that arrive close together into one
+  # model execution; it is off unless enabled. See docs/dynamic-batching.md.
+  # model_defaults:
+  #   dynamic_batching:
+  #     enabled: true
+  #     max_queue_delay_ms: 50   # longest a request waits to be batched
+  #     max_batch_size: 200      # combined batch size that dispatches at once
+
 models:
   - name: "model3"
     device: "cpu"
@@ -22,6 +32,12 @@ models:
   # queue_capacity must be greater than 0.
   # For models backed by main.py (instead of a .pt file), device and queue_capacity
   # are still required by this schema but are unused by the server.
+  #
+  # dynamic_batching (optional) overrides server.model_defaults for one model,
+  # e.g. to opt it out:
+  #   - name: "mymodel"
+  #     dynamic_batching:
+  #       enabled: false
   #
   # backend: "python" | "rust" (optional). When set, it selects the model's
   # backend explicitly instead of auto-detecting from the folder contents. Use it

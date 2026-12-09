@@ -305,6 +305,7 @@ It is required because the server uses it to:
 - select the models loaded eagerly at startup (at least one is required)
 - choose execution device per model (`cpu`, `cuda`, or `cuda:<index>` on multi-GPU systems)
 - size each model request queue (`queue_capacity`)
+- optionally batch a model's queued requests into one execution (`dynamic_batching`, per model or under `server.model_defaults`; off by default — see [Dynamic batching](docs/dynamic-batching.md))
 - choose the server bind address (`server.bind_addr`)
 - optionally serve HTTP — Prometheus `/metrics` and `/v2/health/*` probes (`server.http_addr`; omitted = off)
 - find model folders (`server.ml_backends_path`)

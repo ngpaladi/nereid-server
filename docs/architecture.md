@@ -48,6 +48,10 @@ available, the call is rejected right away with `ResourceExhausted`.
   ![Backpressure sequence. The gRPC handler validates a ModelInfer request, then tries to acquire a permit. If none are free it returns RESOURCE_EXHAUSTED to the client immediately; otherwise it runs infer on the backend, receives the output tensor, and returns a ModelInferResponse.](diagrams/backpressure.svg){ width="740" style="max-width:100%;height:auto" loading="lazy" }
 </figure>
 
+With [dynamic batching](dynamic-batching.md) enabled for a model, an admitted request joins the
+model's batching queue instead of running at once, and keeps its permit until its batch has
+executed — so `queue_capacity` bounds queued and executing requests together.
+
 So nereid sheds load rather than growing a backlog it has no real intention of getting through.
 That's the more useful behavior for a client that is going to retry anyway: a fast rejection is
 information, while a queue that keeps accepting work just converts overload into latency and hides
