@@ -30,6 +30,8 @@ half = { version = "2", optional = true }
 # Compile-time C++ models, bridged with `cxx` and linked into the server. Vendor
 # it as a git submodule / workspace member; adding a model rebuilds the server.
 cxx-models = { path = "crates/cxx-models", optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "ansi", "std", "registry"] }
 
 [features]
 # Default build keeps the two original backends (TorchScript `.pt` + Python) for

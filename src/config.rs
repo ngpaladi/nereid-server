@@ -103,6 +103,10 @@ pub struct ServerSection {
     /// `bind_addr` because that one speaks gRPC.
     #[serde(default)]
     pub http_addr: Option<String>,
+    /// Log level and outputs; see `crate::logging`. Absent: `info`, as text,
+    /// on stdout.
+    #[serde(default)]
+    pub logging: crate::logging::LoggingConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -230,6 +234,8 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
             .into());
         }
     }
+
+    config.server.logging.validate()?;
 
     if let Some(capacity) = config.server.model_defaults.queue_capacity {
         validate_capacity(capacity)?;

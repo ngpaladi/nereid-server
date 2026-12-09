@@ -11,6 +11,7 @@ mod backends;
 mod config;
 mod dtype;
 mod http;
+mod logging;
 mod metrics;
 mod triton;
 
@@ -208,6 +209,9 @@ impl Nereid for NereidService {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = Path::new("nereid.yaml");
     let config = load_server_config(config_path)?;
+    // Nothing is logged before this point: a config that cannot be read fails
+    // startup through the error returned above.
+    logging::init(&config.server.logging)?;
 
     let addr = config.server.bind_addr.parse()?;
     let model_manager = Arc::new(
@@ -333,6 +337,7 @@ mod checkpoint_e2e_tests {
     ) -> (SocketAddr, Arc<ModelManager>) {
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends_path.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),

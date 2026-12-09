@@ -739,6 +739,7 @@ mod triton_e2e_tests {
     ) -> (SocketAddr, Arc<ModelManager>) {
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
@@ -954,6 +955,7 @@ mod triton_e2e_tests {
         assert!(fixtures_dir().join("multi").is_dir(), "multi missing");
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
@@ -1235,6 +1237,7 @@ mod triton_e2e_tests {
 
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
@@ -1384,6 +1387,7 @@ mod triton_e2e_tests {
         );
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
