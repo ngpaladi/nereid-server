@@ -48,6 +48,7 @@ DO_RUN=0                       # run the server after building
 declare -a EXTRA_CARGO_ARGS=() # passthrough args after `--`
 declare -a FEATURES=()         # extra cargo features added on top of the selection
 BACKENDS=""                    # exact backend set (implies --no-default-features)
+DYNAMIC_BATCHING=1             # compile in dynamic batching (the `dynamic-batching` feature)
 
 # libtorch source resolution
 LIBTORCH_VERSION="2.5.1"       # the version tch 0.18.x links against
@@ -109,6 +110,11 @@ Backend selection (build only the backends you want):
   --cpp               Add the C++ subprocess backend (compiles a model's
                         main.cpp at startup; needs a C++ compiler at runtime).
   --features <list>   Add an arbitrary comma-separated cargo feature list.
+  --no-dynamic-batching
+                      Build without dynamic batching: dynamic_batching settings
+                        in nereid.yaml are accepted and ignored. For testing and
+                        profiling. Batching is otherwise always built, with or
+                        without --backends.
   # With no --backends, the default torch+python backends stay on and --onnx /
   # --tensorflow add to them. bundled builds bundle whichever runtimes are linked.
   #
@@ -160,6 +166,7 @@ while [[ $# -gt 0 ]]; do
     --cpp)              FEATURES+=("cpp"); shift ;;
     --features)         FEATURES+=("${2:?--features needs a value}"); shift 2 ;;
     --features=*)       FEATURES+=("${1#*=}"); shift ;;
+    --no-dynamic-batching) DYNAMIC_BATCHING=0; shift ;;
     --release)          PROFILE="release"; shift ;;
     --debug)            PROFILE="debug"; shift ;;
     --device)           DEVICE="${2:?--device needs a value}"; shift 2 ;;
@@ -373,12 +380,20 @@ declare -a CARGO_ARGS=(build)
 [[ "$PROFILE" == "release" ]] && CARGO_ARGS+=(--release)
 [[ -n "$JOBS" ]] && CARGO_ARGS+=(-j "$JOBS")
 
+# `dynamic-batching` is a default cargo feature, so it is lost whenever the
+# defaults are turned off. Turning it off means turning the defaults off and
+# naming the default backends again; keeping it under --backends means naming it.
+if [[ $DYNAMIC_BATCHING -eq 0 && -z "$BACKENDS" ]]; then
+  BACKENDS="torch,python"
+fi
+
 declare -a SELECTED=()
 if [[ -n "$BACKENDS" ]]; then
   IFS=',' read -r -a explicit <<< "$BACKENDS"
   SELECTED+=("${explicit[@]}")
 fi
 SELECTED+=("${FEATURES[@]}")
+[[ $DYNAMIC_BATCHING -eq 1 && -n "$BACKENDS" ]] && SELECTED+=("dynamic-batching")
 
 # Is the torch (.pt / libtorch) backend part of this build? It's on by default
 # unless an explicit --backends set omits it.
@@ -406,6 +421,7 @@ fi
 log "Building nereid-server (profile=$PROFILE, device=$DEVICE, link=$LINK_MODE)"
 [[ -n "$BACKENDS" ]] && log "Backends: $BACKENDS${FEATURES[*]:+ (+ ${FEATURES[*]})}"
 [[ ${#FEATURES[@]} -gt 0 ]] && log "Features: ${FEATURES[*]}"
+[[ $DYNAMIC_BATCHING -eq 0 ]] && log "Dynamic batching: disabled (--no-dynamic-batching)"
 [[ ${#BUILD_ENV[@]} -gt 0 ]] && log "Build env: ${BUILD_ENV[*]}"
 
 ( cd "$REPO_ROOT" && env "${BUILD_ENV[@]}" cargo "${CARGO_ARGS[@]}" )
