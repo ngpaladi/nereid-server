@@ -11,6 +11,7 @@ mod backends;
 mod config;
 mod dtype;
 mod http;
+mod logging;
 mod metrics;
 mod triton;
 
@@ -174,25 +175,16 @@ impl Nereid for NereidService {
             return Err(Status::invalid_argument("model_name is required"));
         }
 
-        let contract = self
-            .model_manager
-            .contract(&model_name)
-            .cloned()
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ))
-            })?;
-
+        let entry = self.model_manager.lookup(&model_name)?;
         // From here the request is attributed to the model in the metrics.
-        let timer = self.model_manager.begin_request(&model_name)?;
+        let timer = entry.metrics.begin();
 
         // When the model declares an input tensor, validate and reassemble it
         // from the request stream; otherwise drain the (input-less) stream. The
         // backend then streams its `Checkpoint` response (Python backends also
         // interleave stdout/stderr log chunks).
-        let input = if contract.has_input() {
-            match collect_input_tensor(&mut stream, &contract, &model_name).await {
+        let input = if entry.contract.has_input() {
+            match collect_input_tensor(&mut stream, &entry.contract, &model_name).await {
                 Ok(tensor) => Some(tensor),
                 Err(status) => {
                     timer.fail(&status);
@@ -205,7 +197,7 @@ impl Nereid for NereidService {
         };
 
         // The stream owns the timer from here and ends it when it completes.
-        Ok(Response::new(self.model_manager.checkpoint(
+        Ok(Response::new(entry.checkpoint(
             &model_name,
             input,
             timer,
@@ -217,10 +209,13 @@ impl Nereid for NereidService {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = Path::new("nereid.yaml");
     let config = load_server_config(config_path)?;
+    // Nothing is logged before this point: a config that cannot be read fails
+    // startup through the error returned above.
+    logging::init(&config.server.logging)?;
 
     let addr = config.server.bind_addr.parse()?;
     let model_manager = Arc::new(
-        ModelManager::from_config(&config)
+        ModelManager::from_config(&config, config_path)
             .map_err(|status| std::io::Error::other(status.to_string()))?,
     );
 
@@ -234,19 +229,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         let listener = tokio::net::TcpListener::bind(http_addr).await?;
         let http_root = format!("http://{}", listener.local_addr()?);
-        println!("Prometheus metrics at {http_root}/metrics");
-        println!("HTTP health at {http_root}/v2/health/live and /v2/health/ready");
+        tracing::info!("Prometheus metrics at {http_root}/metrics");
+        tracing::info!("HTTP health at {http_root}/v2/health/live and /v2/health/ready");
         let manager = model_manager.clone();
         tokio::spawn(async move {
             if let Err(err) = http::serve_on(listener, manager).await {
-                eprintln!("[nereid-server] HTTP endpoint stopped: {err}");
+                tracing::error!(error = %err, "HTTP endpoint stopped");
             }
         });
     }
 
     let nereid = NereidService::new(model_manager.clone());
     let triton = TritonService::new(model_manager);
-    println!("gRPC server listening on {}", addr);
+    tracing::info!("gRPC server listening on {addr}");
 
     // allow messages up to 128MB in TritonServer
     let max_msg_size = 128 * 1024 * 1024;
@@ -342,14 +337,18 @@ mod checkpoint_e2e_tests {
     ) -> (SocketAddr, Arc<ModelManager>) {
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends_path.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
             },
             models,
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let nereid = NereidService::new(model_manager.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0")

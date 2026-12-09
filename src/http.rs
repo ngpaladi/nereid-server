@@ -19,11 +19,14 @@
 
 use std::sync::Arc;
 
+use crate::config::ModelSettings;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
-use axum::routing::get;
+use axum::routing::{get, post};
+
 use tokio::net::TcpListener;
 
 use crate::backend::ModelManager;
@@ -33,6 +36,8 @@ use crate::triton::version_available;
 /// The routes above, over the shared `ModelManager`.
 pub fn router(model_manager: Arc<ModelManager>) -> Router {
     Router::new()
+        .route("/v2/repository/models/{name}/load", post(load))
+        .route("/v2/repository/models/{name}/unload", post(unload))
         .route("/metrics", get(metrics))
         .route("/v2/health/live", get(live))
         .route("/v2/health/ready", get(ready))
@@ -42,6 +47,112 @@ pub fn router(model_manager: Arc<ModelManager>) -> Router {
             get(model_version_ready),
         )
         .with_state(model_manager)
+}
+
+fn parameters(body: &[u8]) -> Result<ModelSettings, tonic::Status> {
+    use serde_json::{Map, Value};
+    use tonic::Status;
+
+    let mut settings = ModelSettings::default();
+    if body.is_empty() {
+        return Ok(settings);
+    }
+    let mut fields: Map<String, Value> =
+        serde_json::from_slice(body).map_err(|err| Status::invalid_argument(err.to_string()))?;
+    let parameters = fields.remove("parameters");
+    if let Some(field) = fields.keys().next() {
+        return Err(Status::invalid_argument(format!(
+            "unknown request field '{field}'"
+        )));
+    }
+    if let Some(parameters) = parameters {
+        let parameters = parameters
+            .as_object()
+            .ok_or_else(|| Status::invalid_argument("parameters must be an object"))?;
+        for (key, value) in parameters {
+            match key.as_str() {
+                "device" => {
+                    settings.device = Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| Status::invalid_argument("device must be a string"))?
+                            .parse()
+                            .map_err(Status::invalid_argument)?,
+                    )
+                }
+                "queue_capacity" => {
+                    settings.queue_capacity = Some(
+                        value
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or_else(|| {
+                                Status::invalid_argument(
+                                    "queue_capacity must be a positive integer",
+                                )
+                            })?,
+                    )
+                }
+                _ => {
+                    return Err(Status::invalid_argument(format!(
+                        "unknown parameter '{key}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(settings)
+}
+
+fn lifecycle_response(
+    result: Result<(), tonic::Status>,
+) -> (
+    StatusCode,
+    [(axum::http::HeaderName, &'static str); 1],
+    String,
+) {
+    let (code, body) = match result {
+        Ok(()) => (StatusCode::OK, "{}".to_owned()),
+        Err(status) => {
+            let code = match status.code() {
+                tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                tonic::Code::NotFound => StatusCode::NOT_FOUND,
+                tonic::Code::FailedPrecondition => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                code,
+                serde_json::json!({"error":status.message()}).to_string(),
+            )
+        }
+    };
+    (code, [(CONTENT_TYPE, "application/json")], body)
+}
+
+async fn load(
+    State(manager): State<Arc<ModelManager>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> impl axum::response::IntoResponse {
+    lifecycle_response(async { manager.load(name, parameters(&body)?).await }.await)
+}
+
+async fn unload(
+    State(manager): State<Arc<ModelManager>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> impl axum::response::IntoResponse {
+    lifecycle_response(
+        async {
+            let settings = parameters(&body)?;
+            if settings.device.is_some() || settings.queue_capacity.is_some() {
+                return Err(tonic::Status::invalid_argument(
+                    "unload takes no parameters",
+                ));
+            }
+            manager.unload(&name).await
+        }
+        .await,
+    )
 }
 
 /// Serve the HTTP surface on an already-bound listener until shut down.
@@ -108,8 +219,10 @@ mod tests {
         );
         let config = ServerConfig {
             server: ServerSection {
+                logging: Default::default(),
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
             },
             models: vec![ModelConfig {
@@ -120,8 +233,10 @@ mod tests {
                 signature: None,
             }],
         };
-        let manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve_on(listener, manager.clone()));
@@ -157,7 +272,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_endpoint_serves_prometheus_text() {
         let (addr, manager) = spawn_http().await;
-        manager.begin_request("model3").unwrap().succeed();
+        manager.lookup("model3").unwrap().metrics.begin().succeed();
 
         let (status, headers, body) = http_get(addr, "/metrics").await;
         assert_eq!(status, "HTTP/1.1 200 OK");

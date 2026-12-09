@@ -169,7 +169,7 @@ fn preload_libtorch_cuda() {
     {
         for library in ["libc10_cuda.so", "libtorch_cuda.so"] {
             if let Err(err) = dlopen_library(library) {
-                eprintln!("failed to preload {library}: {err}");
+                tracing::warn!(library, error = %err, "failed to preload a libtorch CUDA library");
             }
         }
     }

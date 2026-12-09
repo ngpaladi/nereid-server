@@ -12,15 +12,88 @@ use std::path::Path;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawServerConfig")]
 pub struct ServerConfig {
     pub server: ServerSection,
     pub models: Vec<ModelConfig>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSettings {
+    pub device: Option<ModelDevice>,
+    pub queue_capacity: Option<usize>,
+}
+
+impl ModelSettings {
+    pub fn apply(self, model: &mut ModelConfig) {
+        if let Some(device) = self.device {
+            model.device = device;
+        }
+        if let Some(capacity) = self.queue_capacity {
+            model.queue_capacity = capacity;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServerConfig {
+    server: ServerSection,
+    models: Vec<RawModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModel {
+    name: String,
+    device: Option<ModelDevice>,
+    queue_capacity: Option<usize>,
+    backend: Option<String>,
+    signature: Option<String>,
+}
+
+impl ServerSection {
+    pub fn default_model(&self, name: String) -> ModelConfig {
+        ModelConfig {
+            name,
+            device: self.model_defaults.device.unwrap_or(ModelDevice::Cpu),
+            queue_capacity: self.model_defaults.queue_capacity.unwrap_or(1),
+            backend: None,
+            signature: None,
+        }
+    }
+}
+
+impl From<RawServerConfig> for ServerConfig {
+    fn from(raw: RawServerConfig) -> Self {
+        let models = raw
+            .models
+            .into_iter()
+            .map(|m| {
+                let mut model = raw.server.default_model(m.name);
+                ModelSettings {
+                    device: m.device,
+                    queue_capacity: m.queue_capacity,
+                }
+                .apply(&mut model);
+                model.backend = m.backend;
+                model.signature = m.signature;
+                model
+            })
+            .collect();
+        Self {
+            server: raw.server,
+            models,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
+    #[serde(default)]
+    pub model_defaults: ModelSettings,
     pub bind_addr: String,
     pub ml_backends_path: String,
     /// The plain-HTTP address: Prometheus `GET /metrics` and the KServe v2
@@ -30,6 +103,10 @@ pub struct ServerSection {
     /// `bind_addr` because that one speaks gRPC.
     #[serde(default)]
     pub http_addr: Option<String>,
+    /// Log level and outputs; see `crate::logging`. Absent: `info`, as text,
+    /// on stdout.
+    #[serde(default)]
+    pub logging: crate::logging::LoggingConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -67,7 +144,7 @@ impl ModelConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelDevice {
     Cpu,
     Cuda(usize),
@@ -79,7 +156,15 @@ impl<'de> Deserialize<'de> for ModelDevice {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        match raw.as_str() {
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for ModelDevice {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
             "cpu" => Ok(ModelDevice::Cpu),
             "cuda" => Ok(ModelDevice::Cuda(0)),
             other => other
@@ -87,9 +172,9 @@ impl<'de> Deserialize<'de> for ModelDevice {
                 .and_then(|index| index.parse::<usize>().ok())
                 .map(ModelDevice::Cuda)
                 .ok_or_else(|| {
-                    serde::de::Error::custom(format!(
+                    format!(
                         "invalid device '{other}': expected \"cpu\", \"cuda\", or \"cuda:<index>\""
-                    ))
+                    )
                 }),
         }
     }
@@ -150,6 +235,11 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
         }
     }
 
+    config.server.logging.validate()?;
+
+    if let Some(capacity) = config.server.model_defaults.queue_capacity {
+        validate_capacity(capacity)?;
+    }
     if config.models.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -168,13 +258,7 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
             .into());
         }
 
-        if model.queue_capacity == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("queue_capacity must be > 0 for model '{}'", model.name),
-            )
-            .into());
-        }
+        validate_capacity(model.queue_capacity)?;
 
         if !seen.insert(model.name.clone()) {
             return Err(std::io::Error::new(
@@ -186,6 +270,14 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
     }
 
     Ok(())
+}
+
+pub fn validate_capacity(capacity: usize) -> Result<(), &'static str> {
+    if capacity == 0 || capacity > tokio::sync::Semaphore::MAX_PERMITS {
+        Err("queue_capacity must be > 0 and within the semaphore limit")
+    } else {
+        Ok(())
+    }
 }
 
 /// Whether two address strings name the same socket: compared as parsed
@@ -205,6 +297,22 @@ mod tests {
 
     fn parse_config(raw: &str) -> Result<ServerConfig, serde_yaml::Error> {
         serde_yaml::from_str(raw)
+    }
+
+    #[test]
+    fn partial_settings_resolve_independently() {
+        let cfg = parse_config("server: {bind_addr: localhost:1, ml_backends_path: ., model_defaults: {device: 'cuda:1'}}\nmodels: [{name: a, queue_capacity: 4}]").unwrap();
+        let mut model = cfg.models[0].clone();
+        assert_eq!(model.device, ModelDevice::Cuda(1));
+        assert_eq!(model.queue_capacity, 4);
+        super::ModelSettings {
+            device: Some(ModelDevice::Cpu),
+            queue_capacity: None,
+        }
+        .apply(&mut model);
+        assert_eq!(model.device, ModelDevice::Cpu);
+        assert_eq!(model.queue_capacity, 4);
+        assert_eq!(cfg.server.default_model("b".into()).queue_capacity, 1);
     }
 
     #[test]
