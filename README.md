@@ -42,8 +42,10 @@ servable:
   contract the native `Nereid/Checkpoint` path uses); byte-passthrough over any fixed-width
   KServe dtype.
 
-The request datatype must match the model's declared `data_type` (default `FP32`). nereid
-serves a single implicit model version, `"1"`. **Not implemented (deferred):** Rust
+The request datatype must match the model's declared `data_type` (default `FP32`). A model
+may be served in several versions, selected per request with `model_version` (empty: the highest
+loaded; a model without version directories is version `"1"`) — see
+[Model versions](docs/model-versions.md). **Not implemented (deferred):** Rust
 `UINT16/32/64` and `BYTES`; the HTTP/REST `/v2` mirror and the model load/unload, config and
 statistics RPCs.
 

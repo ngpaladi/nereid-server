@@ -27,6 +27,8 @@ ones you want.
   `model_inference.textproto` says, the batching rules, and the subprocess tensor contract.
 - **[Model repository layouts](model-repository.md)** — serving an existing Triton model
   repository (`config.pbtxt` and version directories) as it stands.
+- **[Model versions](model-versions.md)** — keeping several versions of a model in its folder,
+  choosing which are loaded, and selecting one per request.
 - **[KServe v2 compatibility](triton.md)** — how nereid speaks KServe v2 on the wire, which RPCs
   are implemented, and how to check that for yourself.
 - **[Prometheus metrics](metrics.md)** — Triton's inference request metrics, served on `/metrics`,

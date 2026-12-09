@@ -49,7 +49,7 @@ models:
 | `platform`, `backend` | Select the nereid backend (table below). |
 | `max_batch_size` | The contract's `max_batch_size`; `0` or unset means no batch dimension. |
 | `input`, `output` | The tensors: `name`, `data_type` (`TYPE_FP32` becomes `FP32`), `dims` (batch dimension excluded, `-1` is variable). Output datatypes are authoritative, as in the nested `model_inference.textproto` form. |
-| `version_policy` | Which version directory is served (below). |
+| `version_policy` | Which version directories are served (below). |
 | `default_model_filename` | The SavedModel directory's name, for a TensorFlow model that does not use `model.savedmodel`. |
 
 Both spellings of a repeated field are accepted (`input [ {...}, {...} ]` and one `input {...}` per
@@ -75,9 +75,9 @@ other entry in the model folder is ignored. `version_policy` chooses among them 
 - `all { }`: every version;
 - `specific { versions: [ ... ] }`: exactly those, and it is an error if one has no directory.
 
-nereid serves **one** version per model, the highest the policy selects, and reports it on the wire
-as version `"1"` like every other model. Serving several versions side by side is tracked in
-[#24](https://github.com/ngpaladi/nereid-server/issues/24).
+Every version the policy selects is loaded and served under its own number; a `versions` list on
+the model in `nereid.yaml` overrides the policy. All versions share the one `config.pbtxt`, so they
+share a contract. See [Model versions](model-versions.md) for how a request selects one.
 
 ### Choosing between several configs
 

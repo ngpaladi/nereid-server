@@ -37,3 +37,12 @@ models:
   #     device: "cpu"
   #     queue_capacity: 8
   #     backend: "python"
+  #
+  # versions: [<n>, ...] (optional). The versions of the model to serve, for a
+  # model that keeps several in numbered subdirectories of its folder (the
+  # model at the folder root is version 1). Omitted: only the highest-numbered
+  # version is served. See docs/model-versions.md.
+  #   - name: "mymodel"
+  #     device: "cpu"
+  #     queue_capacity: 8
+  #     versions: [1, 2]

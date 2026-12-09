@@ -57,3 +57,9 @@ A failed preparation leaves the model inactive. If a client disconnects during p
 Stage each revision in a separate directory inside the repository. Use a model-name symlink and atomically replace that link with one pointing to the new revision. Unload the active name and load it again to read the new artifacts and contract. Keep the old directory until its admitted requests finish, since backends such as Python open files during execution.
 
 Restart eagerly loads the YAML model list with its configured settings. To retire a model across restarts, unload it and remove its YAML entry, keeping at least one startup model configured. Publish YAML changes by atomic file replacement.
+
+## Versions
+
+Load and unload act on a model as a whole. A load loads every version the model's `versions` list
+(or, when it has none, the repository) selects, and fails as a whole if any of them fails; an
+unload removes them all. See [Model versions](model-versions.md).
