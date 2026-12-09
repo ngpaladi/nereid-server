@@ -102,6 +102,9 @@ curl -s http://localhost:8002/metrics
 What each series measures in nereid, the `reason` values, and example PromQL are in the
 **[docs site](docs/metrics.md)**.
 
+Metrics are a default-on Cargo feature: `./build.sh --no-metrics` builds a server without them
+(no counters, no `/metrics` route) — see [compile-time options](docs/building.md#compile-time-options).
+
 ## Model folder contract
 Each model must be a folder under `<server.ml_backends_path>/<model_name>/` with:
 - `requirements.txt`
