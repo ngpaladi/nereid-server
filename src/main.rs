@@ -11,6 +11,12 @@ mod backends;
 mod config;
 mod dtype;
 mod http;
+// Without the `metrics` feature, a no-op stand-in with the same interface takes
+// the module's place, so nothing on the inference path is conditional.
+#[cfg(feature = "metrics")]
+mod metrics;
+#[cfg(not(feature = "metrics"))]
+#[path = "metrics_disabled.rs"]
 mod metrics;
 mod triton;
 
@@ -225,6 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         let listener = tokio::net::TcpListener::bind(http_addr).await?;
         let http_root = format!("http://{}", listener.local_addr()?);
+        #[cfg(feature = "metrics")]
         println!("Prometheus metrics at {http_root}/metrics");
         println!("HTTP health at {http_root}/v2/health/live and /v2/health/ready");
         let manager = model_manager.clone();
@@ -363,6 +370,7 @@ mod checkpoint_e2e_tests {
     }
 
     /// The integer sample of the series `name{labels}` in rendered metrics.
+    #[cfg(feature = "metrics")]
     fn metric(text: &str, name: &str, labels: &str) -> u64 {
         let prefix = format!("{name}{{{labels}}} ");
         text.lines()
@@ -1269,6 +1277,7 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
     /// The native `Checkpoint` path is accounted in the same `nv_inference_*`
     /// series as `ModelInfer`: a batch-2 success on the Rust backend, then a
     /// shape mismatch (`OTHER`), both attributed to the model.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn checkpoint_is_counted_in_prometheus_metrics() {
         let ml_backends = fixtures_dir();
@@ -1325,6 +1334,7 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
 
     /// A Python model's own `Checkpoint` stream is accounted through the same
     /// timer: exit code 0 is a success, a non-zero exit a `BACKEND` failure.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn python_checkpoint_outcomes_are_counted() {
         let (ml_backends, name) =

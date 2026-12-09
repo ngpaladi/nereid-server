@@ -778,6 +778,7 @@ mod triton_e2e_tests {
     }
 
     /// The integer sample of the series `name{labels}` in rendered metrics.
+    #[cfg(feature = "metrics")]
     fn metric(text: &str, name: &str, labels: &str) -> u64 {
         let prefix = format!("{name}{{{labels}}} ");
         text.lines()
@@ -2526,6 +2527,7 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
     /// for its model: a batch-2 success counts one request, two inferences and
     /// one execution with non-zero latencies; a shape mismatch is one `OTHER`
     /// failure; a request for an unknown model is attributed to no one.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn model_infer_is_counted_in_prometheus_metrics() {
         assert!(fixtures_dir().join("model3").is_dir(), "model3 missing");
@@ -2623,6 +2625,7 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
 
     /// A queue-full rejection is a `REJECTED` failure, and only the request
     /// that actually ran is a success.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn backpressure_rejection_is_counted_as_rejected() {
         let main_py = "\

@@ -75,13 +75,18 @@ impl ComputeClock {
     /// The inputs are ready and the model is about to execute: the end of
     /// `compute_input`.
     pub fn infer_begins(&mut self) {
-        self.infer_began = Some(Instant::now());
+        // The marks feed only the metrics; without them, skip the clock read.
+        if cfg!(feature = "metrics") {
+            self.infer_began = Some(Instant::now());
+        }
     }
 
     /// The model has executed and its outputs are about to be extracted: the
     /// start of `compute_output`.
     pub fn infer_ends(&mut self) {
-        self.infer_ended = Some(Instant::now());
+        if cfg!(feature = "metrics") {
+            self.infer_ended = Some(Instant::now());
+        }
     }
 
     /// Stop the clock (`infer` has returned) and split the run.
@@ -383,6 +388,7 @@ impl ModelManager {
     }
 
     /// The Prometheus registry every request is accounted in.
+    #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> &Arc<InferenceMetrics> {
         &self.metrics
     }
@@ -807,7 +813,9 @@ pub(crate) fn missing_feature(model_name: &str, what: &str, feature: &str) -> St
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, ComputeClock, ComputeTimes, Tensor, detect_backend, run_backend};
+    #[cfg(feature = "metrics")]
+    use super::ComputeTimes;
+    use super::{Backend, ComputeClock, Tensor, detect_backend, run_backend};
     use std::fs;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -858,6 +866,7 @@ mod tests {
         let current = manager.lookup("model3").unwrap();
         assert_eq!(current.permits.available_permits(), 2);
         assert!(!Arc::ptr_eq(&current, &original));
+        #[cfg(feature = "metrics")]
         assert!(Arc::ptr_eq(&current.metrics, &original.metrics));
         let inputs = vec![Tensor {
             name: "input".into(),
@@ -977,8 +986,10 @@ mod tests {
     }
 
     /// A backend that spends a known time in each compute phase.
+    #[cfg(feature = "metrics")]
     struct Phased;
 
+    #[cfg(feature = "metrics")]
     impl Backend for Phased {
         fn platform(&self) -> &'static str {
             "test"
@@ -999,6 +1010,7 @@ mod tests {
     }
 
     /// The three compute phases are the backend's own marks, as in Triton.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn run_backend_splits_the_run_at_the_backends_marks() {
         let execution = run_backend(Arc::new(Phased), Vec::new(), None, None)

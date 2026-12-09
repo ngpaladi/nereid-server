@@ -36,7 +36,13 @@ cxx-models = { path = "crates/cxx-models", optional = true }
 # backward compatibility. Build a leaner binary with `--no-default-features` plus
 # only the backends you want, e.g. `--no-default-features --features onnx` for an
 # ONNX-only server that never links libtorch.
-default = ["torch", "python"]
+default = ["torch", "python", "metrics"]
+# Prometheus metrics: the `nv_inference_*` counters and the `/metrics` HTTP
+# route. On by default. Without it the accounting calls on the inference path
+# compile to nothing and `/metrics` is not served — for resource-constrained
+# deployments that are never scraped. Note that `--no-default-features` turns
+# this off along with the default backends; name it again to keep it.
+metrics = []
 # The TorchScript `.pt` backend (links libtorch via `tch`).
 torch = ["dep:tch"]
 # The Python `main.py` backend (no extra crate dependency).

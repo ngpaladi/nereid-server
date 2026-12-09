@@ -2,7 +2,8 @@
 //! port 8002), separate from the gRPC bind address:
 //!
 //! - `GET /metrics` — Triton's inference request metrics for Prometheus (see
-//!   `crate::metrics`).
+//!   `crate::metrics`). Only in a build with the `metrics` Cargo feature (the
+//!   default); without it the route does not exist.
 //! - `GET /v2/health/live`, `GET /v2/health/ready` — the KServe v2 HTTP health
 //!   endpoints, so a Kubernetes liveness/readiness probe can be pointed at
 //!   nereid exactly as it would be at Triton. Both answer `200` with an empty
@@ -30,15 +31,20 @@ use axum::routing::{get, post};
 use tokio::net::TcpListener;
 
 use crate::backend::ModelManager;
+#[cfg(feature = "metrics")]
 use crate::metrics::TEXT_FORMAT;
 use crate::triton::version_available;
 
 /// The routes above, over the shared `ModelManager`.
 pub fn router(model_manager: Arc<ModelManager>) -> Router {
-    Router::new()
+    let router = Router::new();
+    // Built without the `metrics` feature there is nothing to scrape, so the
+    // route does not exist (404) rather than serving an empty exposition.
+    #[cfg(feature = "metrics")]
+    let router = router.route("/metrics", get(metrics));
+    router
         .route("/v2/repository/models/{name}/load", post(load))
         .route("/v2/repository/models/{name}/unload", post(unload))
-        .route("/metrics", get(metrics))
         .route("/v2/health/live", get(live))
         .route("/v2/health/ready", get(ready))
         .route("/v2/models/{name}/ready", get(model_ready))
@@ -163,6 +169,7 @@ pub async fn serve_on(
     axum::serve(listener, router(model_manager)).await
 }
 
+#[cfg(feature = "metrics")]
 async fn metrics(
     State(manager): State<Arc<ModelManager>>,
 ) -> ([(axum::http::HeaderName, &'static str); 1], String) {
@@ -268,6 +275,18 @@ mod tests {
         )
     }
 
+    #[cfg(not(feature = "metrics"))]
+    #[tokio::test]
+    async fn metrics_endpoint_is_absent_without_the_feature() {
+        let (addr, _manager) = spawn_http().await;
+        let (status, _, _) = http_get(addr, "/metrics").await;
+        assert_eq!(status, "HTTP/1.1 404 Not Found");
+        // The rest of the HTTP surface is unaffected.
+        let (status, _, _) = http_get(addr, "/v2/health/ready").await;
+        assert_eq!(status, "HTTP/1.1 200 OK");
+    }
+
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn metrics_endpoint_serves_prometheus_text() {
         let (addr, manager) = spawn_http().await;
