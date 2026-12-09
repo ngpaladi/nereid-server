@@ -17,7 +17,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// All a `cxx` model's folder carries is the tensor contract; the code itself is
 /// linked into the server. Registered with `auto_detect: false`, so this is

@@ -371,7 +371,7 @@ impl GrpcInferenceService for TritonService {
         use crate::proto::model_repository_parameter::ParameterChoice;
         let request = request.into_inner();
         self.check_repository(&request.repository_name)?;
-        let mut settings = crate::config::ModelSettings::default();
+        let mut settings = crate::configuration::ModelSettings::default();
         for (key, param) in request.parameters {
             match (key.as_str(), param.parameter_choice) {
                 ("device", Some(ParameterChoice::StringParam(value))) => {
@@ -676,7 +676,7 @@ fn serialize_multi(
 #[cfg(test)]
 mod triton_e2e_tests {
     use super::*;
-    use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+    use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
     use crate::proto::grpc_inference_service_client::GrpcInferenceServiceClient;
     use crate::proto::grpc_inference_service_server::GrpcInferenceServiceServer;
     use std::net::SocketAddr;
@@ -1222,7 +1222,7 @@ mod triton_e2e_tests {
     #[cfg(feature = "cxx")]
     #[tokio::test]
     async fn cxx_model_infer_returns_input_plus_one() {
-        use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+        use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
         assert!(
             fixtures_dir()
                 .join("cxxadd")
@@ -1377,7 +1377,7 @@ mod triton_e2e_tests {
     #[tokio::test]
     #[ignore = "requires an NVIDIA GPU with CUDA/cuDNN"]
     async fn onnx_cuda_smoke() {
-        use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+        use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
         assert!(
             fixtures_dir().join("onnxadd").join("model.onnx").is_file(),
             "onnxadd fixture missing"
@@ -1555,7 +1555,7 @@ mod triton_e2e_tests {
         let path =
             std::env::temp_dir().join(format!("nereid-lifecycle-{}.yaml", std::process::id()));
         std::fs::write(&path, format!("server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: multi}}]",root.display())).unwrap();
-        let config = crate::config::load_server_config(&path).unwrap();
+        let config = crate::configuration::load_server_config(&path).unwrap();
         let manager = Arc::new(ModelManager::from_config(&config, &path).unwrap());
         let mut grpc = connect(serve_triton(manager.clone()).await).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

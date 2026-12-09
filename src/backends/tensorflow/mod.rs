@@ -6,7 +6,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A TensorFlow SavedModel folder (`saved_model.pb` + `variables/`) plus the
 /// tensor contract.

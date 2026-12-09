@@ -16,7 +16,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A C++ model folder: the tensor contract plus something to run — `main.cpp`
 /// (compiled at startup), a `build.sh` that produces the executable, or a

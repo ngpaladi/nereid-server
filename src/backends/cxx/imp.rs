@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use tonic::Status;
 
 use crate::backend::{Backend, ComputeClock, Contract, Tensor};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 pub struct CxxBackend {
     // `cxx_models::CxxModel` is `Send` but not `Sync`; the `Mutex` serializes

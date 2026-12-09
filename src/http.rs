@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use crate::config::ModelSettings;
+use crate::configuration::ModelSettings;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -204,7 +204,7 @@ fn readiness(manager: &ModelManager, name: &str, version: &str) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+    use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

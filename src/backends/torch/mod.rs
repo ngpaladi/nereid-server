@@ -12,7 +12,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A `.pt` model folder: a TorchScript file plus the tensor contract.
 fn detect(model_dir: &Path) -> bool {

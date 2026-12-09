@@ -8,7 +8,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A `main.py` + `requirements.txt` folder.
 fn detect(model_dir: &Path) -> bool {

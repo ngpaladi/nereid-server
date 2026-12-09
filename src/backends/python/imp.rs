@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use crate::backend::{Backend, CheckpointStream, ComputeClock, Contract, Tensor};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 use crate::proto::{CheckpointResponse, TensorChunk};
 
 const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;

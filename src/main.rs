@@ -8,14 +8,14 @@ mod backend;
 // after `backend` (whose registry they populate); each self-registers, so this
 // is the only line that knows they exist.
 mod backends;
-mod config;
+mod configuration;
 mod dtype;
 mod http;
 mod metrics;
 mod triton;
 
 use backend::{Contract, ModelManager, Tensor};
-use config::load_server_config;
+use configuration::load_server_config;
 use proto::grpc_inference_service_server::GrpcInferenceServiceServer;
 use proto::nereid_server::{Nereid, NereidServer};
 use proto::{
@@ -272,7 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod checkpoint_e2e_tests {
     use super::*;
-    use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+    use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
     use proto::checkpoint_request::Payload;
     use proto::nereid_client::NereidClient;
     use proto::{CheckpointMeta, HealthCheckRequest, TensorChunk, ViewModelsRequest};

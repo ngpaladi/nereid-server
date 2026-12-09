@@ -9,7 +9,7 @@ use tonic::Status;
 
 use crate::backend::Tensor as NTensor;
 use crate::backend::{Backend, ComputeClock, Contract};
-use crate::config::{ModelConfig, ModelDevice};
+use crate::configuration::{ModelConfig, ModelDevice};
 
 pub struct TorchBackend {
     // libtorch's `CModule` isn't `Sync`; the `Mutex` serializes inference (as
@@ -316,7 +316,7 @@ fn run_forward_pass(model: &CModule, inputs: &[IValue]) -> Result<Vec<Tensor>, t
 #[cfg(test)]
 mod tests {
     use super::find_exactly_one_pt_model_file;
-    use crate::config::load_server_config;
+    use crate::configuration::load_server_config;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};

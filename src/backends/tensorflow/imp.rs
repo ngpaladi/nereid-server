@@ -11,7 +11,7 @@ use tonic::Status;
 use crate::backend::Tensor;
 use crate::backend::native_common::{bytes_to_vec, dispatch_dtype_tf, slice_to_bytes};
 use crate::backend::{Backend, ComputeClock, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A resolved feed/fetch: the graph operation plus its output index.
 struct IoBinding {

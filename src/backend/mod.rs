@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tonic::Status;
 
-use crate::config::{
+use crate::configuration::{
     ModelConfig, ModelSettings, ServerConfig, load_server_config, validate_capacity,
 };
 use crate::metrics::{ComputeTimes, InferenceMetrics, PendingSlot, RequestTimer};
@@ -826,7 +826,7 @@ mod tests {
     #[cfg(feature = "torch")]
     #[tokio::test]
     async fn reload_preserves_admitted_entry_and_metrics() {
-        use crate::config::{ModelSettings, load_server_config};
+        use crate::configuration::{ModelSettings, load_server_config};
         let dir = temp_dir("lifecycle");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ml-backends");
         let path = dir.join("nereid.yaml");

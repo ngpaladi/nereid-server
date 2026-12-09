@@ -11,7 +11,7 @@ use tonic::Status;
 
 use super::subprocess::{self, TensorInput};
 use crate::backend::{Backend, ComputeClock, Contract, Tensor};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 pub struct CppBackend {
     model_name: String,
