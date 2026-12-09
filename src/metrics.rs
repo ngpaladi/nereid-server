@@ -4,8 +4,9 @@
 //! the `nv_inference_*` counts, cumulative latencies, and the pending-request
 //! gauge — rendered in the text exposition format for the `/metrics` endpoint
 //! (`crate::http`, on `server.http_addr`), so a Prometheus scrape config,
-//! Grafana dashboard, or alert rule written for Triton reads nereid unchanged. Every series carries Triton's `model` and `version`
-//! labels; nereid's single implicit version is `"1"`.
+//! Grafana dashboard, or alert rule written for Triton reads nereid unchanged.
+//! Every series carries Triton's `model` and `version` labels: one set of
+//! series per version of each model.
 //!
 //! Deliberately out of scope: Triton's GPU/CPU/memory utilization metrics, the
 //! response-cache metrics, and the opt-in latency summaries/histograms.
@@ -15,9 +16,9 @@
 //! - A [`RequestTimer`] is opened once a request has named a configured model
 //!   *and an available version* (both the KServe `ModelInfer` and native
 //!   `Checkpoint` surfaces open one), and the model's pending gauge goes up.
-//!   Every series here is labelled `version="1"`, so a request naming a version
-//!   nereid does not serve is attributed nowhere rather than being charged to
-//!   the version that never saw it.
+//!   A request is counted against the version that serves it, so one naming a
+//!   version nereid does not serve is attributed nowhere rather than being
+//!   charged to a version that never saw it.
 //! - The `ModelManager` releases the pending slot
 //!   ([`RequestTimer::take_pending`]) the moment the backend starts running the
 //!   request, and marks the execution once it is done
@@ -36,18 +37,15 @@
 //!   timer dropped before either — the handler's future was cancelled because
 //!   the client went away — counts as `CANCELED`.
 //!
-//! The counters are plain atomics and the model set is fixed at startup, so
-//! recording is lock-free and the registry never grows.
+//! Requests update atomic counters. Each loaded name retains one series across reloads.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tonic::{Code, Status};
-
-use crate::triton::MODEL_VERSION;
 
 /// The Prometheus text exposition format's content type, for whoever serves
 /// [`InferenceMetrics::render`] over HTTP.
@@ -103,7 +101,7 @@ impl FailureReason {
 /// One model's counters. Field names track the metric names minus the
 /// `nv_inference_` prefix.
 #[derive(Default)]
-struct ModelMetrics {
+pub struct ModelMetrics {
     request_success: AtomicU64,
     /// Indexed by `FailureReason::ALL` position.
     request_failure: [AtomicU64; 4],
@@ -117,40 +115,59 @@ struct ModelMetrics {
     pending_request_count: AtomicU64,
 }
 
-/// The registry: one [`ModelMetrics`] per configured model, in config order.
+/// One registered series set: a model, one of its versions, and the counters.
+type Registered = (String, u64, Arc<ModelMetrics>);
+
+/// The registry: one [`ModelMetrics`] per version of each configured model, in
+/// load order.
+#[derive(Default)]
 pub struct InferenceMetrics {
-    models: Vec<(String, Arc<ModelMetrics>)>,
-    by_name: HashMap<String, Arc<ModelMetrics>>,
+    models: RwLock<Vec<Registered>>,
 }
 
 impl InferenceMetrics {
-    /// Build the registry for a fixed set of models. Every series is emitted
-    /// from the start (at zero), as Triton does, so `rate()` queries have a
-    /// baseline before the first request.
-    pub fn new<I, S>(model_names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut models = Vec::new();
-        let mut by_name = HashMap::new();
-        for name in model_names {
-            let name: String = name.into();
-            let metrics = Arc::new(ModelMetrics::default());
-            by_name.insert(name.clone(), metrics.clone());
-            models.push((name, metrics));
+    /// The counters for `version` of the model `name`, created on first use.
+    /// Registering the same pair again returns the same counters, so a model
+    /// that is unloaded and loaded again keeps counting where it left off.
+    pub fn register(&self, name: &str, version: u64) -> Arc<ModelMetrics> {
+        let mut models = self.models.write().unwrap();
+        if let Some((_, _, metrics)) = models
+            .iter()
+            .find(|(model, ver, _)| model == name && *ver == version)
+        {
+            return metrics.clone();
         }
-        Self { models, by_name }
+        let metrics = Arc::new(ModelMetrics::default());
+        models.push((name.to_owned(), version, metrics.clone()));
+        metrics
     }
 
-    /// Open the accounting for one request to `model_name`, or `None` when the
-    /// model is not registered. The model's pending gauge goes up until the
-    /// request starts executing (or ends before it does).
-    pub fn begin(&self, model_name: &str) -> Option<RequestTimer> {
-        let model = self.by_name.get(model_name)?.clone();
+    #[cfg(test)]
+    fn new<const N: usize>(names: [&str; N]) -> Self {
+        let registry = Self::default();
+        for name in names {
+            registry.register(name, 1);
+        }
+        registry
+    }
+
+    #[cfg(test)]
+    fn begin(&self, name: &str) -> Option<RequestTimer> {
+        self.models
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(key, _, _)| key == name)
+            .map(|(_, _, metrics)| metrics.begin())
+    }
+}
+
+impl ModelMetrics {
+    pub fn begin(self: &Arc<Self>) -> RequestTimer {
+        let model = self.clone();
         model.pending_request_count.fetch_add(1, Ordering::Relaxed);
         let slot = model.clone();
-        Some(RequestTimer {
+        RequestTimer {
             model,
             started: Instant::now(),
             queue_us: 0,
@@ -162,13 +179,17 @@ impl InferenceMetrics {
             pending: Some(PendingSlot { model: slot }),
             reason: None,
             finished: false,
-        })
+        }
     }
+}
 
+impl InferenceMetrics {
     /// Render every series in the Prometheus text exposition format.
     pub fn render(&self) -> String {
+        let models = self.models.read().unwrap().clone();
         let mut out = String::new();
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_request_success",
             "counter",
@@ -183,11 +204,11 @@ impl InferenceMetrics {
             "# HELP nv_inference_request_failure Number of failed inference requests, all batch sizes"
         );
         let _ = writeln!(out, "# TYPE nv_inference_request_failure counter");
-        for (model, metrics) in &self.models {
+        for (model, version, metrics) in &models {
             for (i, reason) in FailureReason::ALL.iter().enumerate() {
                 let _ = writeln!(
                     out,
-                    "nv_inference_request_failure{{model=\"{}\",version=\"{MODEL_VERSION}\",reason=\"{}\"}} {}",
+                    "nv_inference_request_failure{{model=\"{}\",version=\"{version}\",reason=\"{}\"}} {}",
                     escape_label(model),
                     reason.label(),
                     metrics.request_failure[i].load(Ordering::Relaxed)
@@ -195,56 +216,64 @@ impl InferenceMetrics {
             }
         }
 
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_count",
             "counter",
             "Number of inferences performed (does not include cached requests)",
             |m| m.count.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_exec_count",
             "counter",
             "Number of model executions performed (does not include cached requests)",
             |m| m.exec_count.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_request_duration_us",
             "counter",
             "Cumulative inference request duration in microseconds (includes cached requests)",
             |m| m.request_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_queue_duration_us",
             "counter",
             "Cumulative inference queuing duration in microseconds (includes cached requests)",
             |m| m.queue_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_compute_input_duration_us",
             "counter",
             "Cumulative compute input duration in microseconds (does not include cached requests)",
             |m| m.compute_input_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_compute_infer_duration_us",
             "counter",
             "Cumulative compute inference duration in microseconds (does not include cached requests)",
             |m| m.compute_infer_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_compute_output_duration_us",
             "counter",
             "Cumulative inference compute output duration in microseconds (does not include cached requests)",
             |m| m.compute_output_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_pending_request_count",
             "gauge",
@@ -257,7 +286,7 @@ impl InferenceMetrics {
     /// Append one metric family — HELP, TYPE, then a `{model, version}` sample
     /// per model — reading each model's value with `value`.
     fn family(
-        &self,
+        models: &[Registered],
         out: &mut String,
         name: &str,
         kind: &str,
@@ -266,10 +295,10 @@ impl InferenceMetrics {
     ) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} {kind}");
-        for (model, metrics) in &self.models {
+        for (model, version, metrics) in models {
             let _ = writeln!(
                 out,
-                "{name}{{model=\"{}\",version=\"{MODEL_VERSION}\"}} {}",
+                "{name}{{model=\"{}\",version=\"{version}\"}} {}",
                 escape_label(model),
                 value(metrics)
             );

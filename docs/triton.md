@@ -18,18 +18,21 @@ against any other server's model-repository layout.
 ## Implemented RPCs
 
 `ServerLive`, `ServerReady`, `ModelReady`, `ServerMetadata`, `ModelMetadata`, unary `ModelInfer`,
-streaming `ModelStreamInfer`, and `RepositoryIndex`.
+streaming `ModelStreamInfer`, `RepositoryIndex`, `RepositoryModelLoad`, and `RepositoryModelUnload`.
+For the HTTP and gRPC commands, parameters, and retry semantics, see [Runtime model loading](runtime-model-loading.md).
 
 - **Datatypes** are the KServe fixed-width kinds: `FP16/32/64`, `INT8/16/32/64`, `UINT8`, `BOOL`,
   `BF16`, plus `UINT16/32/64` on the native (ONNX/TensorFlow) path.
 - **Inputs** may be sent as `raw_input_contents` (raw little-endian bytes, preferred) or, for FP32,
   the typed `contents`.
-- nereid serves a single implicit model version, `"1"`.
+- A model may be loaded in several [versions](model-versions.md). `model_version` selects one;
+  empty selects the highest loaded, and the response names the version that ran. A model without
+  version directories is version `"1"`.
 - **`RepositoryIndex`** — the model-discovery call a client makes on connect (CMSSW's SONIC
   `TritonService`, for one, uses it to learn which models a server offers). nereid answers with
-  one entry per model in `nereid.yaml`, in that order, each at version `"1"` and state `READY`:
-  every model is loaded before the server listens, so there is no other state to report, and the
-  `ready: true` filter therefore excludes nothing. nereid serves exactly one model repository,
+  loaded models first, in load order, one row per loaded version, each in state `READY`. By default,
+  unloaded model directories follow in alphabetical order with only their name populated.
+  Setting `ready: true` returns only the loaded entries. nereid serves exactly one model repository,
   named after `server.ml_backends_path` as written in `nereid.yaml`; a request may leave
   `repository_name` empty or name that repository, and any other name is rejected with
   `NOT_FOUND`.
@@ -46,8 +49,8 @@ Kubernetes probes speak HTTP, not gRPC, so the KServe v2 health endpoints are se
 |---|---|
 | `GET /v2/health/live` | `200` once the server is up. |
 | `GET /v2/health/ready` | `200` once the server is up. nereid loads every configured model before it listens and fails startup otherwise, so a running server is a ready one — the same answer gRPC `ServerReady` gives. |
-| `GET /v2/models/{name}/ready` | `200` for a configured model, else `400` (Triton's code). |
-| `GET /v2/models/{name}/versions/{version}/ready` | As above, for the single version `1`. |
+| `GET /v2/models/{name}/ready` | `200` for an active model, else `400` (Triton's code). |
+| `GET /v2/models/{name}/versions/{version}/ready` | `200` when that version of the model is loaded, else `400`. |
 
 All answer with an empty body. A probe block for a Deployment:
 
@@ -61,7 +64,7 @@ readinessProbe:
 The rest of the HTTP/REST `/v2` surface — inference and metadata — is not implemented.
 
 > **Not implemented (deferred):** Torch `UINT16/32/64` and `BYTES`; the HTTP/REST `/v2` mirror;
-> and the model load/unload, config and statistics RPCs.
+> and the model config and statistics RPCs.
 
 ## Verifying compatibility
 

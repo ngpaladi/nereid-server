@@ -40,9 +40,9 @@ In the container, publish the port alongside the gRPC one:
 
 ## What is exported
 
-Every series carries Triton's `model` and `version` labels. nereid serves a single implicit model
-version, so `version` is always `"1"`. All series exist from startup, at zero, for every model in
-`nereid.yaml` — so `rate()` has a baseline before the first request, and a model that has never
+Every series carries Triton's `model` and `version` labels: one set of series per loaded
+[version](model-versions.md) of a model, and `"1"` for a model without versions. All series exist
+from startup, at zero, for every loaded version of every model in `nereid.yaml` — so `rate()` has a baseline before the first request, and a model that has never
 been called is visibly idle rather than missing.
 
 ### Counts

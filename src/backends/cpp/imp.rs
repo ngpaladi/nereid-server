@@ -11,7 +11,7 @@ use tonic::Status;
 
 use super::subprocess::{self, TensorInput};
 use crate::backend::{Backend, ComputeClock, Contract, Tensor};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 pub struct CppBackend {
     model_name: String,
@@ -22,33 +22,24 @@ impl CppBackend {
     pub fn load(
         model_dir: &Path,
         model_cfg: &ModelConfig,
-    ) -> Result<(Box<dyn Backend>, Contract), Status> {
+        contract: &Contract,
+    ) -> Result<Box<dyn Backend>, Status> {
         // Compile main.cpp -> `model` on startup (mirrors venv setup).
         prepare_cpp_model(model_dir, &model_cfg.name)?;
 
-        // Like Python, a C++ model's every reply is a typed tensor, so it must
-        // declare output_shape in model_inference.textproto.
-        if !model_dir.join("model_inference.textproto").is_file() {
-            return Err(Status::failed_precondition(format!(
-                "C++ model '{}' must include a model_inference.textproto declaring output_shape",
-                model_cfg.name
-            )));
-        }
-        let contract = Contract::parse(model_dir)?;
+        // Like Python, a C++ model's every reply is a typed tensor, so its
+        // contract must declare an output.
         if contract.outputs.is_empty() {
             return Err(Status::failed_precondition(format!(
-                "C++ model '{}' must declare output_shape in model_inference.textproto (every reply is a typed tensor)",
+                "C++ model '{}' must declare an output in its contract (every reply is a typed tensor)",
                 model_cfg.name
             )));
         }
 
-        Ok((
-            Box::new(CppBackend {
-                model_name: model_cfg.name.clone(),
-                model_dir: model_dir.to_path_buf(),
-            }),
-            contract,
-        ))
+        Ok(Box::new(CppBackend {
+            model_name: model_cfg.name.clone(),
+            model_dir: model_dir.to_path_buf(),
+        }))
     }
 }
 

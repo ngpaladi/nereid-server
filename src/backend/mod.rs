@@ -16,14 +16,16 @@ pub(crate) mod native_common;
 // registry below, so nothing here enumerates them.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tonic::Status;
 
-use crate::config::{ModelConfig, ServerConfig};
+use crate::configuration::{
+    ModelConfig, ModelSettings, ServerConfig, load_server_config, repository, validate_capacity,
+};
 use crate::metrics::{ComputeTimes, InferenceMetrics, PendingSlot, RequestTimer};
 use crate::proto::{CheckpointResponse, TensorChunk};
 
@@ -127,10 +129,52 @@ pub trait Backend: Send + Sync {
     }
 }
 
-struct ModelEntry {
+/// One loaded version of a model: its backend, its contract and its metrics.
+pub struct ModelEntry {
+    config: ModelConfig,
+    /// Which version of the model this is. A model with no versions in its
+    /// folder is version 1.
+    pub version: u64,
+    pub metrics: Arc<crate::metrics::ModelMetrics>,
     backend: Arc<dyn Backend>,
-    contract: Contract,
+    pub contract: Contract,
+    /// Shared by every loaded version of the model, so `queue_capacity` bounds
+    /// the model as a whole however its requests are spread over versions.
     permits: Arc<Semaphore>,
+}
+
+/// Every loaded version of one model. Never empty.
+pub struct LoadedModel {
+    versions: std::collections::BTreeMap<u64, Arc<ModelEntry>>,
+}
+
+impl LoadedModel {
+    /// The highest-numbered loaded version: what a request that names no
+    /// version gets.
+    pub fn latest(&self) -> &Arc<ModelEntry> {
+        self.versions
+            .values()
+            .next_back()
+            .expect("a loaded model has at least one version")
+    }
+
+    /// The loaded version numbers, ascending.
+    pub fn versions(&self) -> Vec<u64> {
+        self.versions.keys().copied().collect()
+    }
+
+    /// The entry a request's version selector names: the latest for an empty
+    /// selector, otherwise exactly the version asked for.
+    fn select(&self, selector: &str) -> Option<&Arc<ModelEntry>> {
+        if selector.is_empty() {
+            return Some(self.latest());
+        }
+        // Only the canonical spelling names a version: "01" and "+1" do not.
+        let version = selector.parse::<u64>().ok()?;
+        (version.to_string() == selector)
+            .then(|| self.versions.get(&version))
+            .flatten()
+    }
 }
 
 pub struct ModelManager {
@@ -138,18 +182,149 @@ pub struct ModelManager {
     /// `server.ml_backends_path`, verbatim (not canonicalized), which is what
     /// a client names in a `RepositoryIndex` request.
     repository_name: String,
-    model_names: Vec<String>,
-    entries: HashMap<String, ModelEntry>,
+    root: PathBuf,
+    yaml_path: PathBuf,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+    active: std::sync::RwLock<ActiveModels>,
     /// Per-model Prometheus counters, shared with the `/metrics` endpoint.
     metrics: Arc<InferenceMetrics>,
+}
+
+struct ActiveModels {
+    model_names: Vec<String>,
+    entries: HashMap<String, Arc<LoadedModel>>,
 }
 
 fn model_log(msg: &str) {
     println!("[nereid-server] {msg}");
 }
 
+fn validate_name(name: &str) -> Result<(), Status> {
+    if name.trim().is_empty()
+        || name.contains(['/', '\\'])
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err(Status::invalid_argument(
+            "model name must be one normal path component",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn model_names_are_single_components() {
+    for invalid in ["", " ", ".", "..", "/a", "a/b", "a/", "a\\b"] {
+        assert!(validate_name(invalid).is_err(), "{invalid:?}");
+    }
+    assert!(validate_name("model.v1").is_ok());
+}
+
+fn prepare_model(
+    ml_backends_dir: &Path,
+    model_cfg: &ModelConfig,
+    config_name: Option<&str>,
+    metrics: &InferenceMetrics,
+) -> Result<LoadedModel, Status> {
+    validate_name(&model_cfg.name)?;
+    let model_dir =
+        std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
+            Status::new(
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    tonic::Code::NotFound
+                } else {
+                    tonic::Code::FailedPrecondition
+                },
+                format!(
+                    "failed to resolve model directory for '{}' under '{}': {err}",
+                    model_cfg.name,
+                    ml_backends_dir.display()
+                ),
+            )
+        })?;
+    if !model_dir.starts_with(ml_backends_dir) || model_dir == ml_backends_dir {
+        return Err(Status::invalid_argument(
+            "model directory must be inside the repository",
+        ));
+    }
+    if !model_dir.is_dir() {
+        return Err(Status::failed_precondition(format!(
+            "configured model '{}' is not a directory under '{}'",
+            model_cfg.name,
+            ml_backends_dir.display()
+        )));
+    }
+
+    // What counts as a nereid model folder, for telling version directories
+    // from other numbered directories: the declared backend's folder shape,
+    // else any auto-detectable one.
+    let is_model_folder = |dir: &Path| match model_cfg.backend.as_deref() {
+        Some(declared) => registrations()
+            .find(|r| r.name == declared || r.aliases.contains(&declared))
+            .is_some_and(|r| (r.detect)(dir)),
+        None => registrations().any(|r| r.auto_detect && (r.detect)(dir)),
+    };
+    let resolved = repository::resolve(
+        &model_dir,
+        &model_cfg.name,
+        config_name,
+        model_cfg.versions.as_deref(),
+        &is_model_folder,
+    )?;
+
+    let permits = Arc::new(Semaphore::new(model_cfg.queue_capacity));
+    let mut versions = std::collections::BTreeMap::new();
+    for resolved_version in resolved.versions {
+        let version = resolved_version.version;
+        // A version directory may be a symlink; like the model folder itself
+        // it must stay inside the repository.
+        let load_dir = std::fs::canonicalize(&resolved_version.load_dir).map_err(|err| {
+            Status::failed_precondition(format!(
+                "failed to resolve version {version} of model '{}': {err}",
+                model_cfg.name
+            ))
+        })?;
+        if !load_dir.starts_with(ml_backends_dir) {
+            return Err(Status::invalid_argument(
+                "model version directory must be inside the repository",
+            ));
+        }
+        let registration = match (model_cfg.backend.as_deref(), resolved.backend) {
+            // A Triton-layout model names its backend in config.pbtxt, and its
+            // files are not where the folder signatures look, so the backend
+            // is taken by name (an explicit `backend:` in nereid.yaml still
+            // wins).
+            (declared, Some(named)) => {
+                registration_named(declared.unwrap_or(named), &model_cfg.name)?
+            }
+            (declared, None) => detect_backend(&load_dir, &model_cfg.name, declared)?,
+        };
+        let contract = resolved_version.contract;
+        let backend = (registration.load)(&load_dir, model_cfg, &contract)?;
+        model_log(&format!(
+            "loaded model={} model_version={version} backend={} version={}",
+            model_cfg.name, registration.name, registration.version
+        ));
+        versions.insert(
+            version,
+            Arc::new(ModelEntry {
+                config: model_cfg.clone(),
+                version,
+                metrics: metrics.register(&model_cfg.name, version),
+                backend: Arc::from(backend),
+                contract,
+                permits: permits.clone(),
+            }),
+        );
+    }
+    Ok(LoadedModel { versions })
+}
+
 impl ModelManager {
-    pub fn from_config(config: &ServerConfig) -> Result<Self, Status> {
+    pub fn from_config(config: &ServerConfig, yaml_path: &Path) -> Result<Self, Status> {
         let ml_backends_dir =
             std::fs::canonicalize(&config.server.ml_backends_path).map_err(|err| {
                 Status::failed_precondition(format!(
@@ -164,51 +339,102 @@ impl ModelManager {
             )));
         }
 
+        let metrics = Arc::new(InferenceMetrics::default());
         let mut model_names = Vec::with_capacity(config.models.len());
         let mut entries = HashMap::with_capacity(config.models.len());
         for model_cfg in &config.models {
-            let model_dir =
-                std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
-                    Status::failed_precondition(format!(
-                        "failed to resolve model directory for '{}' under '{}': {err}",
-                        model_cfg.name,
-                        ml_backends_dir.display()
-                    ))
-                })?;
-            if !model_dir.is_dir() {
-                return Err(Status::failed_precondition(format!(
-                    "configured model '{}' is not a directory under '{}'",
-                    model_cfg.name,
-                    ml_backends_dir.display()
-                )));
-            }
-
-            let registration =
-                detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
-            let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
-            model_log(&format!(
-                "loaded model={} backend={} version={}",
-                model_cfg.name, registration.name, registration.version
-            ));
-
+            let entry = prepare_model(
+                &ml_backends_dir,
+                model_cfg,
+                config.server.model_config_name.as_deref(),
+                &metrics,
+            )?;
             model_names.push(model_cfg.name.clone());
-            entries.insert(
-                model_cfg.name.clone(),
-                ModelEntry {
-                    backend: Arc::from(backend),
-                    contract,
-                    permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
-                },
-            );
+            entries.insert(model_cfg.name.clone(), Arc::new(entry));
         }
 
-        let metrics = Arc::new(InferenceMetrics::new(model_names.iter().cloned()));
         Ok(Self {
+            root: ml_backends_dir,
+            yaml_path: std::path::absolute(yaml_path)
+                .map_err(|err| Status::internal(err.to_string()))?,
+            lifecycle: Default::default(),
             repository_name: config.server.ml_backends_path.clone(),
-            model_names,
-            entries,
+            active: std::sync::RwLock::new(ActiveModels {
+                model_names,
+                entries,
+            }),
             metrics,
         })
+    }
+
+    pub async fn load(
+        self: &Arc<Self>,
+        name: String,
+        settings: ModelSettings,
+    ) -> Result<(), Status> {
+        validate_name(&name)?;
+        if let Some(capacity) = settings.queue_capacity {
+            validate_capacity(capacity).map_err(Status::invalid_argument)?;
+        }
+        let guard = self.lifecycle.clone().lock_owned().await;
+        // Every version of a model is loaded with the same settings.
+        if let Ok(entry) = self.lookup(&name) {
+            let conflict = if settings.device.is_some_and(|v| v != entry.config.device) {
+                Some("device")
+            } else if settings
+                .queue_capacity
+                .is_some_and(|v| v != entry.config.queue_capacity)
+            {
+                Some("queue_capacity")
+            } else {
+                None
+            };
+            return match conflict {
+                Some(field) => Err(Status::failed_precondition(format!(
+                    "{field} differs for loaded model '{name}'; unload it before reloading"
+                ))),
+                None => Ok(()),
+            };
+        }
+
+        let manager = self.clone();
+        // The worker owns the guard through publication, even if the caller disconnects.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let config = load_server_config(&manager.yaml_path).map_err(|e| {
+                Status::failed_precondition(format!("cannot read model settings: {e}"))
+            })?;
+            let mut model = config
+                .models
+                .into_iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| config.server.default_model(name.clone()));
+            settings.apply(&mut model);
+            let entry = prepare_model(
+                &manager.root,
+                &model,
+                config.server.model_config_name.as_deref(),
+                &manager.metrics,
+            )?;
+            let mut active = manager.active.write().unwrap();
+            active.entries.insert(name.clone(), Arc::new(entry));
+            active.model_names.push(name);
+            Ok(())
+        })
+        .await
+        .map_err(|e| Status::internal(format!("load worker failed: {e}")))?
+    }
+
+    pub async fn unload(&self, name: &str) -> Result<(), Status> {
+        validate_name(name)?;
+        let _guard = self.lifecycle.lock().await;
+        let removed = {
+            let mut active = self.active.write().unwrap();
+            active.model_names.retain(|n| n != name);
+            active.entries.remove(name)
+        };
+        drop(removed);
+        Ok(())
     }
 
     /// The name of the one model repository nereid serves: the configured
@@ -218,7 +444,43 @@ impl ModelManager {
     }
 
     pub fn configured_models(&self) -> Vec<String> {
-        self.model_names.clone()
+        self.active.read().unwrap().model_names.clone()
+    }
+
+    /// Discover repository directories, including in-repository symlinks accepted by load.
+    pub async fn repository_models(&self) -> Result<Vec<String>, Status> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&root)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if validate_name(&name).is_err() {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    let target = match entry.path().canonicalize() {
+                        Ok(path) => path,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if target == root || !target.starts_with(&root) || !target.is_dir() {
+                        continue;
+                    }
+                } else if !kind.is_dir() {
+                    continue;
+                }
+                names.push(name);
+            }
+            names.sort_unstable();
+            Ok(names)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("repository index worker failed: {err}")))?
+        .map_err(|err| Status::internal(format!("cannot list model repository: {err}")))
     }
 
     /// The Prometheus registry every request is accounted in.
@@ -226,30 +488,65 @@ impl ModelManager {
         &self.metrics
     }
 
-    /// Open the metrics accounting for one request to `model_name`. Call it as
-    /// soon as the request has named a configured model and an available
-    /// version, before building its inputs, so `compute_input` and validation
-    /// failures are attributed.
-    pub fn begin_request(&self, model_name: &str) -> Result<RequestTimer, Status> {
-        self.metrics.begin(model_name).ok_or_else(|| {
+    /// Whether the model is loaded and, for a non-empty `version`, whether
+    /// that exact version is.
+    pub fn is_ready(&self, model_name: &str, version: &str) -> bool {
+        self.active
+            .read()
+            .unwrap()
+            .entries
+            .get(model_name)
+            .is_some_and(|model| model.select(version).is_some())
+    }
+
+    /// Every loaded model with its loaded versions (ascending), in load order.
+    pub fn loaded_models(&self) -> Vec<(String, Vec<u64>)> {
+        let active = self.active.read().unwrap();
+        active
+            .model_names
+            .iter()
+            .filter_map(|name| Some((name.clone(), active.entries.get(name)?.versions())))
+            .collect()
+    }
+
+    /// The loaded versions of a model, ascending; empty when it is not loaded.
+    pub fn loaded_versions(&self, name: &str) -> Vec<u64> {
+        self.active
+            .read()
+            .unwrap()
+            .entries
+            .get(name)
+            .map(|model| model.versions())
+            .unwrap_or_default()
+    }
+
+    /// The latest loaded version of a model.
+    pub fn lookup(&self, name: &str) -> Result<Arc<ModelEntry>, Status> {
+        self.lookup_version(name, "")
+    }
+
+    /// The version of a model a request selects: the highest-numbered loaded
+    /// version for an empty `version`, otherwise exactly the one named.
+    /// `NotFound` when the model, or that version of it, is not loaded.
+    pub fn lookup_version(&self, name: &str, version: &str) -> Result<Arc<ModelEntry>, Status> {
+        let active = self.active.read().unwrap();
+        let model = active
+            .entries
+            .get(name)
+            .ok_or_else(|| Status::not_found(format!("model '{name}' is not loaded")))?;
+        model.select(version).cloned().ok_or_else(|| {
+            let loaded: Vec<String> = model.versions().iter().map(u64::to_string).collect();
             Status::not_found(format!(
-                "model '{model_name}' is not configured in nereid.yaml"
+                "version '{version}' of model '{name}' is not loaded (loaded: {})",
+                loaded.join(", ")
             ))
         })
     }
+}
 
-    pub fn is_configured(&self, model_name: &str) -> bool {
-        self.entries.contains_key(model_name)
-    }
-
-    /// The model's tensor contract, for request validation and metadata.
-    pub fn contract(&self, model_name: &str) -> Option<&Contract> {
-        self.entries.get(model_name).map(|e| &e.contract)
-    }
-
-    /// The Triton platform string for the model.
-    pub fn platform(&self, model_name: &str) -> Option<&'static str> {
-        self.entries.get(model_name).map(|e| e.backend.platform())
+impl ModelEntry {
+    pub fn platform(&self) -> &'static str {
+        self.backend.platform()
     }
 
     /// Run one inference. Inputs must already be validated and in the model's
@@ -265,20 +562,15 @@ impl ModelManager {
         inputs: Vec<Tensor>,
         timer: &mut RequestTimer,
     ) -> Result<Vec<Tensor>, Status> {
-        let entry = self.entries.get(model_name).ok_or_else(|| {
-            Status::not_found(format!(
-                "model '{model_name}' is not configured in nereid.yaml"
-            ))
-        })?;
-        let _permit = entry
+        let permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("model queue full, retry later"))?;
-        let batch = inference_count(&entry.contract, &inputs);
-        let backend = entry.backend.clone();
+        let batch = inference_count(&self.contract, &inputs);
+        let backend = self.backend.clone();
         let name = model_name.to_string();
-        let execution = run_backend(backend, inputs, timer.take_pending()).await;
+        let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
         let result = match execution {
             Ok(execution) => {
                 timer.executed(execution.queued, execution.compute, batch);
@@ -304,35 +596,24 @@ impl ModelManager {
     /// over `timer` and ends it when the stream does: `done` with exit code 0
     /// is a success, anything else a failure.
     pub fn checkpoint(
-        &self,
+        self: Arc<Self>,
         model_name: &str,
         input: Option<Tensor>,
         mut timer: RequestTimer,
     ) -> Result<CheckpointStream, Status> {
-        let entry = match self.entries.get(model_name) {
-            Some(entry) => entry,
-            None => {
-                let status = Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ));
-                timer.fail(&status);
-                return Err(status);
-            }
-        };
-        let batch = inference_count(&entry.contract, input.as_slice());
+        let batch = inference_count(&self.contract, input.as_slice());
         if let Some(stream) =
-            entry
-                .backend
-                .checkpoint_stream(model_name, input.clone(), &entry.contract)
+            self.backend
+                .checkpoint_stream(model_name, input.clone(), &self.contract)
         {
             // This path takes no permit: the backend starts the moment the
             // stream exists, so the request stops awaiting execution here.
             drop(timer.take_pending());
-            return Ok(record_stream(stream, timer, batch));
+            return Ok(record_stream(stream, timer, batch, self));
         }
         // Default: run inference and stream the single output tensor.
-        let backend = entry.backend.clone();
-        let permits = entry.permits.clone();
+        let backend = self.backend.clone();
+        let permits = self.permits.clone();
         let name = model_name.to_string();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<CheckpointResponse, Status>>(64);
         tokio::spawn(async move {
@@ -352,8 +633,7 @@ impl ModelManager {
                 }
             };
             let inputs = input.into_iter().collect::<Vec<_>>();
-            let execution = run_backend(backend, inputs, timer.take_pending()).await;
-            drop(permit);
+            let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
             let outputs = match execution {
                 Ok(execution) => {
                     timer.executed(execution.queued, execution.compute, batch);
@@ -411,9 +691,11 @@ async fn run_backend(
     backend: Arc<dyn Backend>,
     inputs: Vec<Tensor>,
     pending: Option<PendingSlot>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Execution, Status> {
     let queued_at = Instant::now();
     let (started, compute, result) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut clock = ComputeClock::start();
         let started = clock.started;
         // Execution begins here: the request is no longer awaiting one.
@@ -436,11 +718,17 @@ async fn run_backend(
 /// `compute_infer`; a terminal `done` with exit code 0 is a success, a non-zero
 /// exit or an error status a backend failure, and a client that stops reading
 /// a cancellation.
-fn record_stream(inner: CheckpointStream, mut timer: RequestTimer, batch: u64) -> CheckpointStream {
+fn record_stream(
+    inner: CheckpointStream,
+    mut timer: RequestTimer,
+    batch: u64,
+    entry: Arc<ModelEntry>,
+) -> CheckpointStream {
     let started = Instant::now();
     let mut inner = inner.into_inner();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<CheckpointResponse, Status>>(64);
     tokio::spawn(async move {
+        let _entry = entry;
         let mut outcome: Option<Result<(), Status>> = None;
         while let Some(item) = inner.recv().await {
             match &item {
@@ -537,9 +825,13 @@ async fn stream_outputs(
         .await;
 }
 
-/// A backend's loader: file path + model config in, a boxed backend plus its
-/// parsed contract out (or a missing-feature error when the engine is off).
-pub type LoadFn = fn(&Path, &ModelConfig) -> Result<(Box<dyn Backend>, Contract), Status>;
+/// A backend's loader: the directory holding the model's files, its config
+/// and its already-parsed contract in; a boxed backend out (or a
+/// missing-feature error when the engine is off). A backend only loads the
+/// model: finding the directory and reading the contract are the core's job
+/// (see [`crate::configuration`]), so the repository layout can change without
+/// touching any backend.
+pub type LoadFn = fn(&Path, &ModelConfig, &Contract) -> Result<Box<dyn Backend>, Status>;
 
 /// A backend's self-registration, collected at link time via [`inventory`]. Each
 /// backend module `submit!`s exactly one of these, so the core never enumerates
@@ -595,6 +887,23 @@ pub(crate) fn dir_has_ext(model_dir: &Path, ext: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The backend registered under `declared` (its name or an alias).
+fn registration_named(
+    declared: &str,
+    model_name: &str,
+) -> Result<&'static BackendRegistration, Status> {
+    registrations()
+        .find(|r| r.name == declared || r.aliases.contains(&declared))
+        .ok_or_else(|| {
+            let known: Vec<&str> = registrations().map(|r| r.name).collect();
+            Status::failed_precondition(format!(
+                "model '{model_name}' declares unknown backend \"{declared}\"; \
+                 known backends: {}",
+                known.join(", ")
+            ))
+        })
+}
+
 /// Pick the backend for a model: the explicitly-declared one, else the single
 /// auto-detected match. Consults only the registry, so it never names a specific
 /// backend — new backends slot in by registering.
@@ -604,16 +913,7 @@ fn detect_backend(
     declared: Option<&str>,
 ) -> Result<&'static BackendRegistration, Status> {
     if let Some(declared) = declared {
-        let registration = registrations()
-            .find(|r| r.name == declared || r.aliases.contains(&declared))
-            .ok_or_else(|| {
-                let known: Vec<&str> = registrations().map(|r| r.name).collect();
-                Status::failed_precondition(format!(
-                    "model '{model_name}' declares unknown backend \"{declared}\"; \
-                 known backends: {}",
-                    known.join(", ")
-                ))
-            })?;
+        let registration = registration_named(declared, model_name)?;
         if registration.auto_detect && !(registration.detect)(model_dir) {
             return Err(Status::failed_precondition(format!(
                 "model '{model_name}' declares backend \"{declared}\" but its folder is not {}",
@@ -675,6 +975,72 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nereid-detect-{prefix}-{nanos}"));
         fs::create_dir_all(&path).expect("create temp dir");
         path
+    }
+
+    #[cfg(feature = "torch")]
+    #[tokio::test]
+    async fn reload_preserves_admitted_entry_and_metrics() {
+        use crate::configuration::{ModelSettings, load_server_config};
+        let dir = temp_dir("lifecycle");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ml-backends");
+        let path = dir.join("nereid.yaml");
+        let yaml = format!(
+            "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: model3}}]",
+            root.display()
+        );
+        fs::write(&path, &yaml).unwrap();
+        let config = load_server_config(&path).unwrap();
+        let manager = Arc::new(super::ModelManager::from_config(&config, &path).unwrap());
+        let original = manager.lookup("model3").unwrap();
+        let mut timer = original.metrics.begin();
+        manager.unload("model3").await.unwrap();
+        assert!(manager.lookup("model3").is_err());
+        fs::write(&path, "broken").unwrap();
+        assert!(
+            manager
+                .load("model3".into(), Default::default())
+                .await
+                .is_err()
+        );
+        assert!(manager.configured_models().is_empty());
+        fs::write(&path, yaml).unwrap();
+        let settings = ModelSettings {
+            queue_capacity: Some(2),
+            ..Default::default()
+        };
+        manager.load("model3".into(), settings).await.unwrap();
+        let current = manager.lookup("model3").unwrap();
+        assert_eq!(current.permits.available_permits(), 2);
+        assert!(!Arc::ptr_eq(&current, &original));
+        assert!(Arc::ptr_eq(&current.metrics, &original.metrics));
+        let inputs = vec![Tensor {
+            name: "input".into(),
+            dtype: "float32".into(),
+            shape: vec![1, 16],
+            data: vec![0; 64],
+        }];
+        assert!(
+            !original
+                .infer("model3", inputs, &mut timer)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        timer.succeed();
+        manager.load("model3".into(), settings).await.unwrap();
+        let conflict = ModelSettings {
+            queue_capacity: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            manager
+                .load("model3".into(), conflict)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -789,7 +1155,7 @@ mod tests {
     /// The three compute phases are the backend's own marks, as in Triton.
     #[tokio::test]
     async fn run_backend_splits_the_run_at_the_backends_marks() {
-        let execution = run_backend(Arc::new(Phased), Vec::new(), None)
+        let execution = run_backend(Arc::new(Phased), Vec::new(), None, None)
             .await
             .expect("blocking task joins");
         let ComputeTimes {
@@ -819,7 +1185,7 @@ mod tests {
     /// not be charged to the backend.
     #[tokio::test]
     async fn run_backend_times_infer_on_the_worker_not_on_resume() {
-        let execution = tokio::spawn(run_backend(Arc::new(Instant), Vec::new(), None));
+        let execution = tokio::spawn(run_backend(Arc::new(Instant), Vec::new(), None, None));
         // Let the task reach `spawn_blocking`, then hog the (single) runtime
         // thread so its completion cannot be observed for a while.
         tokio::task::yield_now().await;

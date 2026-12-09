@@ -11,7 +11,7 @@ use tonic::Status;
 use crate::backend::Tensor;
 use crate::backend::native_common::{bytes_to_vec, dispatch_dtype_tf, slice_to_bytes};
 use crate::backend::{Backend, ComputeClock, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A resolved feed/fetch: the graph operation plus its output index.
 struct IoBinding {
@@ -37,11 +37,11 @@ impl TensorflowBackend {
     pub fn load(
         model_dir: &Path,
         model_cfg: &ModelConfig,
-    ) -> Result<(Box<dyn Backend>, Contract), Status> {
-        let contract = Contract::parse(model_dir)?;
+        contract: &Contract,
+    ) -> Result<Box<dyn Backend>, Status> {
         if !contract.has_input() {
             return Err(Status::failed_precondition(format!(
-                "TensorFlow model '{}' must declare input_shape in model_inference.textproto",
+                "TensorFlow model '{}' must declare an input in its contract",
                 model_cfg.name
             )));
         }
@@ -89,17 +89,14 @@ impl TensorflowBackend {
         let inputs = resolve(&input_keys, true)?;
         let outputs = resolve(&output_keys, false)?;
 
-        Ok((
-            Box::new(TensorflowBackend {
-                inner: Mutex::new(Loaded {
-                    bundle,
-                    _graph: graph,
-                    inputs,
-                    outputs,
-                }),
+        Ok(Box::new(TensorflowBackend {
+            inner: Mutex::new(Loaded {
+                bundle,
+                _graph: graph,
+                inputs,
+                outputs,
             }),
-            contract,
-        ))
+        }))
     }
 }
 

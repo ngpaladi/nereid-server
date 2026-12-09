@@ -1,8 +1,14 @@
-// Parses and validates the server YAML configuration.
-// Defines the backend-agnostic server/model config types (device resolution and
-// any backend-specific handling live in the `backend` modules) and enforces
-// basic checks (required fields, non-empty names, unique model names, and
-// positive queue capacity).
+//! Everything nereid reads to decide what to serve and how: the server YAML
+//! (`nereid.yaml`) here, and a model's tensor contract in [`contract`].
+//!
+//! The server/model config types are backend-agnostic (device resolution and
+//! any backend-specific handling live in the `backend` modules); this module
+//! enforces the basic checks (required fields, non-empty names, unique model
+//! names, and positive queue capacity).
+
+pub mod contract;
+pub mod pbtxt;
+pub mod repository;
 
 use std::collections::HashSet;
 use std::fs;
@@ -12,15 +18,91 @@ use std::path::Path;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawServerConfig")]
 pub struct ServerConfig {
     pub server: ServerSection,
     pub models: Vec<ModelConfig>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSettings {
+    pub device: Option<ModelDevice>,
+    pub queue_capacity: Option<usize>,
+}
+
+impl ModelSettings {
+    pub fn apply(self, model: &mut ModelConfig) {
+        if let Some(device) = self.device {
+            model.device = device;
+        }
+        if let Some(capacity) = self.queue_capacity {
+            model.queue_capacity = capacity;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServerConfig {
+    server: ServerSection,
+    models: Vec<RawModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModel {
+    name: String,
+    device: Option<ModelDevice>,
+    queue_capacity: Option<usize>,
+    backend: Option<String>,
+    signature: Option<String>,
+    versions: Option<Vec<u64>>,
+}
+
+impl ServerSection {
+    pub fn default_model(&self, name: String) -> ModelConfig {
+        ModelConfig {
+            name,
+            device: self.model_defaults.device.unwrap_or(ModelDevice::Cpu),
+            queue_capacity: self.model_defaults.queue_capacity.unwrap_or(1),
+            backend: None,
+            signature: None,
+            versions: None,
+        }
+    }
+}
+
+impl From<RawServerConfig> for ServerConfig {
+    fn from(raw: RawServerConfig) -> Self {
+        let models = raw
+            .models
+            .into_iter()
+            .map(|m| {
+                let mut model = raw.server.default_model(m.name);
+                ModelSettings {
+                    device: m.device,
+                    queue_capacity: m.queue_capacity,
+                }
+                .apply(&mut model);
+                model.backend = m.backend;
+                model.signature = m.signature;
+                model.versions = m.versions;
+                model
+            })
+            .collect();
+        Self {
+            server: raw.server,
+            models,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
+    #[serde(default)]
+    pub model_defaults: ModelSettings,
     pub bind_addr: String,
     pub ml_backends_path: String,
     /// The plain-HTTP address: Prometheus `GET /metrics` and the KServe v2
@@ -30,6 +112,11 @@ pub struct ServerSection {
     /// `bind_addr` because that one speaks gRPC.
     #[serde(default)]
     pub http_addr: Option<String>,
+    /// Triton's `--model-config-name`: a Triton-layout model that has a
+    /// `configs/<name>.pbtxt` uses it instead of its `config.pbtxt`. Models
+    /// without that file, and nereid-layout models, are unaffected.
+    #[serde(default)]
+    pub model_config_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -57,6 +144,11 @@ pub struct ModelConfig {
     #[serde(default)]
     #[cfg_attr(not(feature = "tensorflow"), allow(dead_code))]
     pub signature: Option<String>,
+    /// The versions of the model to serve. Absent: the repository decides (the
+    /// highest-numbered version, or a Triton model's `version_policy`).
+    /// Present: exactly these, each of which must exist in the repository.
+    #[serde(default)]
+    pub versions: Option<Vec<u64>>,
 }
 
 impl ModelConfig {
@@ -67,7 +159,7 @@ impl ModelConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelDevice {
     Cpu,
     Cuda(usize),
@@ -79,7 +171,15 @@ impl<'de> Deserialize<'de> for ModelDevice {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        match raw.as_str() {
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for ModelDevice {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
             "cpu" => Ok(ModelDevice::Cpu),
             "cuda" => Ok(ModelDevice::Cuda(0)),
             other => other
@@ -87,9 +187,9 @@ impl<'de> Deserialize<'de> for ModelDevice {
                 .and_then(|index| index.parse::<usize>().ok())
                 .map(ModelDevice::Cuda)
                 .ok_or_else(|| {
-                    serde::de::Error::custom(format!(
+                    format!(
                         "invalid device '{other}': expected \"cpu\", \"cuda\", or \"cuda:<index>\""
-                    ))
+                    )
                 }),
         }
     }
@@ -150,6 +250,19 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
         }
     }
 
+    if let Some(name) = &config.server.model_config_name
+        && (name.trim().is_empty() || name.contains(['/', '\\']) || name.starts_with('.'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "server.model_config_name must be a plain file stem (configs/<name>.pbtxt)",
+        )
+        .into());
+    }
+
+    if let Some(capacity) = config.server.model_defaults.queue_capacity {
+        validate_capacity(capacity)?;
+    }
     if config.models.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -168,12 +281,9 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
             .into());
         }
 
-        if model.queue_capacity == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("queue_capacity must be > 0 for model '{}'", model.name),
-            )
-            .into());
+        validate_capacity(model.queue_capacity)?;
+        if let Some(versions) = &model.versions {
+            validate_versions(versions).map_err(|msg| format!("model '{}': {msg}", model.name))?;
         }
 
         if !seen.insert(model.name.clone()) {
@@ -185,6 +295,32 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
         }
     }
 
+    Ok(())
+}
+
+pub fn validate_capacity(capacity: usize) -> Result<(), &'static str> {
+    if capacity == 0 || capacity > tokio::sync::Semaphore::MAX_PERMITS {
+        Err("queue_capacity must be > 0 and within the semaphore limit")
+    } else {
+        Ok(())
+    }
+}
+
+/// A model's `versions` list must name at least one version, each a positive
+/// integer, none of them twice.
+pub fn validate_versions(versions: &[u64]) -> Result<(), String> {
+    if versions.is_empty() {
+        return Err("versions must list at least one version (omit it to serve the latest)".into());
+    }
+    let mut seen = HashSet::with_capacity(versions.len());
+    for version in versions {
+        if *version == 0 {
+            return Err("versions must be positive integers".into());
+        }
+        if !seen.insert(version) {
+            return Err(format!("version {version} is listed twice"));
+        }
+    }
     Ok(())
 }
 
@@ -208,6 +344,22 @@ mod tests {
     }
 
     #[test]
+    fn partial_settings_resolve_independently() {
+        let cfg = parse_config("server: {bind_addr: localhost:1, ml_backends_path: ., model_defaults: {device: 'cuda:1'}}\nmodels: [{name: a, queue_capacity: 4}]").unwrap();
+        let mut model = cfg.models[0].clone();
+        assert_eq!(model.device, ModelDevice::Cuda(1));
+        assert_eq!(model.queue_capacity, 4);
+        super::ModelSettings {
+            device: Some(ModelDevice::Cpu),
+            queue_capacity: None,
+        }
+        .apply(&mut model);
+        assert_eq!(model.device, ModelDevice::Cpu);
+        assert_eq!(model.queue_capacity, 4);
+        assert_eq!(cfg.server.default_model("b".into()).queue_capacity, 1);
+    }
+
+    #[test]
     fn config_parses_when_valid() {
         let config = parse_config(
             r#"
@@ -226,6 +378,57 @@ models:
         assert!(
             config.server.http_addr.is_none(),
             "HTTP is off unless configured"
+        );
+    }
+
+    #[test]
+    fn model_config_name_must_be_a_file_stem() {
+        let with = |name: &str| {
+            parse_config(&format!(
+                "server: {{bind_addr: 'localhost:1', ml_backends_path: ., model_config_name: '{name}'}}\nmodels: [{{name: a}}]"
+            ))
+            .expect("config should parse")
+        };
+        validate_server_config(&with("gpu")).expect("a plain name is accepted");
+        for bad in ["", " ", "../x", "a/b", ".hidden"] {
+            assert!(validate_server_config(&with(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn versions_list_is_validated() {
+        let with = |versions: &str| {
+            parse_config(&format!(
+                "server: {{bind_addr: 'localhost:1', ml_backends_path: .}}\nmodels: [{{name: a, versions: {versions}}}]"
+            ))
+        };
+        let config = with("[3, 1]").expect("config should parse");
+        validate_server_config(&config).expect("distinct versions validate");
+        assert_eq!(config.models[0].versions, Some(vec![3, 1]));
+
+        let omitted = parse_config(
+            "server: {bind_addr: 'localhost:1', ml_backends_path: .}\nmodels: [{name: a}]",
+        )
+        .expect("config should parse");
+        assert_eq!(omitted.models[0].versions, None);
+
+        for (bad, expected) in [
+            ("[]", "at least one"),
+            ("[1, 2, 1]", "twice"),
+            ("[0]", "positive"),
+        ] {
+            let err = validate_server_config(&with(bad).expect("config should parse"))
+                .expect_err(bad)
+                .to_string();
+            assert!(
+                err.contains(expected) && err.contains("'a'"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(with("[-1]").is_err(), "a negative version does not parse");
+        assert!(
+            with("['one']").is_err(),
+            "a non-numeric version does not parse"
         );
     }
 

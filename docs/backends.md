@@ -123,7 +123,7 @@ inventory::submit! {
         describes: "a SavedModel (saved_model.pb + variables/) + model_inference.textproto",
         auto_detect: true,              // false = only selectable by declaring it
         detect,                         // does this folder look like my model?
-        load,                           // build the backend, or say which feature is missing
+        load,                           // (folder, config, parsed contract) -> backend
     }
 }
 ```

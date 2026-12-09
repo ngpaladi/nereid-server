@@ -9,7 +9,13 @@ server:
   http_addr: "[::1]:8002"
 
   # This folder must exist in the project root and contain all ML model folders.
+  # A model folder may also be in Triton's layout (config.pbtxt + numbered
+  # version directories); see docs/model-repository.md.
   ml_backends_path: "ml-backends"
+
+  # Optional, Triton's --model-config-name: a Triton-layout model that has a
+  # configs/<name>.pbtxt uses it instead of its config.pbtxt.
+  # model_config_name: "gpu"
 
 models:
   - name: "model3"
@@ -31,3 +37,12 @@ models:
   #     device: "cpu"
   #     queue_capacity: 8
   #     backend: "python"
+  #
+  # versions: [<n>, ...] (optional). The versions of the model to serve, for a
+  # model that keeps several in numbered subdirectories of its folder (the
+  # model at the folder root is version 1). Omitted: only the highest-numbered
+  # version is served. See docs/model-versions.md.
+  #   - name: "mymodel"
+  #     device: "cpu"
+  #     queue_capacity: 8
+  #     versions: [1, 2]

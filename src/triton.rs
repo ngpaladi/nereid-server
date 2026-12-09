@@ -14,14 +14,15 @@
 //! `ModelManager` — so every backend (TorchScript, ONNX, TensorFlow, Python) and
 //! both single- and multi-tensor models flow through one path. The request
 //! datatype must match the model's declared `data_type` (default `FP32`).
-//! nereid serves a single implicit model version, `"1"`.
+//! A model may be loaded in several versions; a request's version selector
+//! picks one (empty: the highest loaded), and an unversioned model is `"1"`.
 //!
 //! Every request is accounted in Triton's `nv_inference_*` Prometheus metrics
 //! (see `crate::metrics`). The KServe v2 HTTP health endpoints (`/v2/health/*`)
 //! and `/metrics` are served by `crate::http` on `server.http_addr`.
 //!
 //! Not implemented (deferred): `BYTES` (variable-length) tensors, the HTTP/REST
-//! `/v2` mirror, and the model load/unload, config and statistics RPCs.
+//! `/v2` mirror, and the model config and statistics RPCs.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,18 +42,15 @@ use crate::proto::repository_index_response::ModelIndex;
 use crate::proto::{
     ModelInferRequest, ModelInferResponse, ModelMetadataRequest, ModelMetadataResponse,
     ModelReadyRequest, ModelReadyResponse, ModelStreamInferResponse, RepositoryIndexRequest,
-    RepositoryIndexResponse, ServerLiveRequest, ServerLiveResponse, ServerMetadataRequest,
-    ServerMetadataResponse, ServerReadyRequest, ServerReadyResponse,
+    RepositoryIndexResponse, RepositoryModelLoadRequest, RepositoryModelLoadResponse,
+    RepositoryModelUnloadRequest, RepositoryModelUnloadResponse, ServerLiveRequest,
+    ServerLiveResponse, ServerMetadataRequest, ServerMetadataResponse, ServerReadyRequest,
+    ServerReadyResponse,
 };
 
 /// KServe spells 32-bit float exactly this way; it's also the default datatype
 /// for a model whose contract omits `data_type`.
 const FP32: &str = "FP32";
-
-/// nereid serves a single, implicit model version. A request may name it
-/// explicitly (`"1"`) or leave it empty; any other version is unavailable. It
-/// is also the `version` label on every Prometheus series.
-pub(crate) const MODEL_VERSION: &str = "1";
 
 /// The `RepositoryIndex` state of every nereid model. Triton's states are
 /// `READY`, `UNAVAILABLE`, `LOADING`, `UNLOADING` and `UNKNOWN`; nereid loads
@@ -208,12 +206,6 @@ fn build_input_tensors(
     Ok((tensors, batch))
 }
 
-/// Whether a requested model version is servable. nereid has no version
-/// concept, so only the implicit version `"1"` (or an empty selector) exists.
-pub(crate) fn version_available(model_version: &str) -> bool {
-    model_version.is_empty() || model_version == MODEL_VERSION
-}
-
 /// The advertised metadata shape for `spec`: a leading `-1` (variable batch)
 /// when a batch dimension is declared, followed by the declared dims.
 fn tensor_metadata(contract: &Contract, spec: &TensorSpec) -> TensorMetadata {
@@ -230,6 +222,17 @@ pub struct TritonService {
 }
 
 impl TritonService {
+    fn check_repository(&self, name: &str) -> Result<(), Status> {
+        let served = self.model_manager.repository_name();
+        if !name.is_empty() && name != served {
+            return Err(Status::not_found(format!(
+                "unknown model repository '{}': this server serves only '{served}'",
+                name
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new(model_manager: Arc<ModelManager>) -> Self {
         Self { model_manager }
     }
@@ -257,8 +260,7 @@ impl GrpcInferenceService for TritonService {
     ) -> Result<Response<ModelReadyResponse>, Status> {
         let request = request.into_inner();
         Ok(Response::new(ModelReadyResponse {
-            ready: self.model_manager.is_configured(&request.name)
-                && version_available(&request.version),
+            ready: self.model_manager.is_ready(&request.name, &request.version),
         }))
     }
 
@@ -269,7 +271,7 @@ impl GrpcInferenceService for TritonService {
         Ok(Response::new(ServerMetadataResponse {
             name: "nereid".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            extensions: Vec::new(),
+            extensions: vec!["model_repository".into()],
         }))
     }
 
@@ -279,17 +281,17 @@ impl GrpcInferenceService for TritonService {
     ) -> Result<Response<ModelMetadataResponse>, Status> {
         let request = request.into_inner();
         let name = request.name;
-        if !self.model_manager.is_configured(&name) || !version_available(&request.version) {
-            return Err(Status::not_found(format!(
-                "model '{name}' (version '{}') is not available",
-                request.version
-            )));
-        }
-
-        let contract = self.model_manager.contract(&name).ok_or_else(|| {
-            Status::not_found(format!("model '{name}' is not configured in nereid.yaml"))
-        })?;
-        let platform = self.model_manager.platform(&name).unwrap_or("").to_string();
+        // The metadata describes the version the request selects (the latest
+        // when it names none) and lists every loaded version.
+        let entry = self.model_manager.lookup_version(&name, &request.version)?;
+        let versions = self
+            .model_manager
+            .loaded_versions(&name)
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        let contract = &entry.contract;
+        let platform = entry.platform().to_string();
 
         let (inputs, outputs) = if contract.strict_output_dtype {
             // Multi-tensor models advertise every named input/output verbatim.
@@ -338,7 +340,7 @@ impl GrpcInferenceService for TritonService {
 
         Ok(Response::new(ModelMetadataResponse {
             name,
-            versions: vec![MODEL_VERSION.to_string()],
+            versions,
             platform,
             inputs,
             outputs,
@@ -352,35 +354,86 @@ impl GrpcInferenceService for TritonService {
         Ok(Response::new(self.infer_once(request.into_inner()).await?))
     }
 
-    /// The model repository index: one `READY` entry per configured model, in
-    /// `nereid.yaml` order, at version `"1"`. Clients that discover what a
-    /// server can serve call this on connect. nereid serves exactly one
-    /// repository, named after `server.ml_backends_path`: a request may leave
-    /// `repository_name` empty (the index of all repositories, as the proto
-    /// defines it) or name that repository; any other name is `NOT_FOUND`.
-    /// Every model is loaded at startup, so `ready: true` filters nothing out.
+    async fn repository_model_load(
+        &self,
+        request: Request<RepositoryModelLoadRequest>,
+    ) -> Result<Response<RepositoryModelLoadResponse>, Status> {
+        use crate::proto::model_repository_parameter::ParameterChoice;
+        let request = request.into_inner();
+        self.check_repository(&request.repository_name)?;
+        let mut settings = crate::configuration::ModelSettings::default();
+        for (key, param) in request.parameters {
+            match (key.as_str(), param.parameter_choice) {
+                ("device", Some(ParameterChoice::StringParam(value))) => {
+                    settings.device = Some(value.parse().map_err(Status::invalid_argument)?)
+                }
+                ("queue_capacity", Some(ParameterChoice::Int64Param(value))) => {
+                    settings.queue_capacity = Some(
+                        usize::try_from(value)
+                            .map_err(|_| Status::invalid_argument("invalid queue_capacity"))?,
+                    )
+                }
+                _ => {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid load parameter '{key}'"
+                    )));
+                }
+            }
+        }
+        self.model_manager
+            .load(request.model_name, settings)
+            .await?;
+        Ok(Response::new(RepositoryModelLoadResponse {}))
+    }
+
+    async fn repository_model_unload(
+        &self,
+        request: Request<RepositoryModelUnloadRequest>,
+    ) -> Result<Response<RepositoryModelUnloadResponse>, Status> {
+        let request = request.into_inner();
+        self.check_repository(&request.repository_name)?;
+        if !request.parameters.is_empty() {
+            return Err(Status::invalid_argument("unload takes no parameters"));
+        }
+        self.model_manager.unload(&request.model_name).await?;
+        Ok(Response::new(RepositoryModelUnloadResponse {}))
+    }
+
+    /// List active models first, followed by name-only entries for unloaded models.
     async fn repository_index(
         &self,
         request: Request<RepositoryIndexRequest>,
     ) -> Result<Response<RepositoryIndexResponse>, Status> {
         let request = request.into_inner();
-        let served = self.model_manager.repository_name();
-        if !request.repository_name.is_empty() && request.repository_name != served {
-            return Err(Status::not_found(format!(
-                "unknown model repository '{}': this server serves only '{served}'",
-                request.repository_name
-            )));
-        }
-        let models = self
-            .model_manager
-            .configured_models()
+        self.check_repository(&request.repository_name)?;
+        let discovered = if request.ready {
+            Vec::new()
+        } else {
+            self.model_manager.repository_models().await?
+        };
+        let loaded = self.model_manager.loaded_models();
+        let loaded_names: std::collections::HashSet<_> =
+            loaded.iter().map(|(name, _)| name).collect();
+        let unloaded: Vec<_> = discovered
             .into_iter()
+            .filter(|name| !loaded_names.contains(name))
             .map(|name| ModelIndex {
                 name,
-                version: MODEL_VERSION.to_string(),
-                state: MODEL_STATE_READY.to_string(),
-                reason: String::new(),
+                ..Default::default()
             })
+            .collect();
+        // One row per loaded version, as Triton lists them.
+        let models = loaded
+            .iter()
+            .flat_map(|(name, versions)| {
+                versions.iter().map(move |version| ModelIndex {
+                    name: name.clone(),
+                    version: version.to_string(),
+                    state: MODEL_STATE_READY.to_string(),
+                    reason: String::new(),
+                })
+            })
+            .chain(unloaded)
             .collect();
         Ok(Response::new(RepositoryIndexResponse { models }))
     }
@@ -441,27 +494,16 @@ impl TritonService {
         if model_name.is_empty() {
             return Err(Status::invalid_argument("model_name is required"));
         }
-        if !version_available(&request.model_version) {
-            return Err(Status::not_found(format!(
-                "model '{model_name}' version '{}' is not available; nereid serves version {MODEL_VERSION}",
-                request.model_version
-            )));
-        }
-        let contract = self
+        // Resolve the version first: the entry it yields is the one the
+        // request is validated against, executed on, and reported as.
+        let entry = self
             .model_manager
-            .contract(&model_name)
-            .cloned()
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ))
-            })?;
-
+            .lookup_version(&model_name, &request.model_version)?;
         // From here the request is attributed to the model in the metrics:
         // every exit below is a counted success or a counted failure.
-        let mut timer = self.model_manager.begin_request(&model_name)?;
+        let mut timer = entry.metrics.begin();
         let result = self
-            .infer_timed(&contract, request, model_name, &mut timer)
+            .infer_timed(&entry, request, model_name, &mut timer)
             .await;
         match &result {
             Ok(_) => timer.succeed(),
@@ -475,18 +517,26 @@ impl TritonService {
     /// request and serializing the response here belong to no compute phase.
     async fn infer_timed(
         &self,
-        contract: &Contract,
+        entry: &crate::backend::ModelEntry,
         mut request: ModelInferRequest,
         model_name: String,
         timer: &mut RequestTimer,
     ) -> Result<ModelInferResponse, Status> {
+        let contract = &entry.contract;
         let (inputs, expected_batch) = build_input_tensors(contract, &mut request, &model_name)?;
-        let outputs = self.model_manager.infer(&model_name, inputs, timer).await?;
+        let outputs = entry.infer(&model_name, inputs, timer).await?;
 
         if contract.strict_output_dtype {
-            serialize_multi(contract, &request, model_name, outputs)
+            serialize_multi(contract, &request, model_name, entry.version, outputs)
         } else {
-            serialize_single(contract, &request, model_name, outputs, expected_batch)
+            serialize_single(
+                contract,
+                &request,
+                model_name,
+                entry.version,
+                outputs,
+                expected_batch,
+            )
         }
     }
 }
@@ -499,6 +549,7 @@ fn serialize_single(
     contract: &Contract,
     request: &ModelInferRequest,
     model_name: String,
+    model_version: u64,
     mut outputs: Vec<Tensor>,
     expected_batch: Option<i64>,
 ) -> Result<ModelInferResponse, Status> {
@@ -527,7 +578,7 @@ fn serialize_single(
     })?;
     Ok(ModelInferResponse {
         model_name,
-        model_version: MODEL_VERSION.to_string(),
+        model_version: model_version.to_string(),
         id: request.id.clone(),
         parameters: Default::default(),
         outputs: vec![InferOutputTensor {
@@ -549,6 +600,7 @@ fn serialize_multi(
     contract: &Contract,
     request: &ModelInferRequest,
     model_name: String,
+    model_version: u64,
     outputs: Vec<Tensor>,
 ) -> Result<ModelInferResponse, Status> {
     if outputs.len() != contract.outputs.len() {
@@ -610,7 +662,7 @@ fn serialize_multi(
 
     Ok(ModelInferResponse {
         model_name,
-        model_version: MODEL_VERSION.to_string(),
+        model_version: model_version.to_string(),
         id: request.id.clone(),
         parameters: Default::default(),
         outputs: out_tensors,
@@ -625,7 +677,7 @@ fn serialize_multi(
 #[cfg(test)]
 mod triton_e2e_tests {
     use super::*;
-    use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+    use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
     use crate::proto::grpc_inference_service_client::GrpcInferenceServiceClient;
     use crate::proto::grpc_inference_service_server::GrpcInferenceServiceServer;
     use std::net::SocketAddr;
@@ -690,7 +742,9 @@ mod triton_e2e_tests {
             server: ServerSection {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: model_name.to_string(),
@@ -698,11 +752,19 @@ mod triton_e2e_tests {
                 queue_capacity,
                 backend: None,
                 signature: None,
+                versions: None,
             }],
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
-        let triton = TritonService::new(model_manager.clone());
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
+        let addr = serve_triton(model_manager.clone()).await;
+        (addr, model_manager)
+    }
+
+    async fn serve_triton(model_manager: Arc<ModelManager>) -> SocketAddr {
+        let triton = TritonService::new(model_manager);
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -715,7 +777,7 @@ mod triton_e2e_tests {
                 .serve_with_incoming(incoming)
                 .await;
         });
-        (addr, model_manager)
+        addr
     }
 
     /// The integer sample of the series `name{labels}` in rendered metrics.
@@ -783,6 +845,83 @@ mod triton_e2e_tests {
             vec![expected_bytes],
             "raw output bytes must match direct forward pass byte-for-byte"
         );
+    }
+
+    /// A Triton-style repository — `config.pbtxt` plus numbered version
+    /// directories, no `model_inference.textproto` — is served as it stands:
+    /// the contract comes from `config.pbtxt`, the backend from its `platform`,
+    /// and the weights from the latest version directory.
+    #[tokio::test]
+    async fn triton_layout_model_is_served_from_its_latest_version() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos();
+        let repository = std::env::temp_dir().join(format!("nereid-triton-layout-{nanos}"));
+        let model_dir = repository.join("mlp");
+        std::fs::create_dir_all(model_dir.join("2")).expect("create version 2");
+        std::fs::create_dir_all(model_dir.join("1")).expect("create version 1");
+        // Version 2 holds the real weights; version 1 would fail to load, so a
+        // passing request proves the latest version is the one served.
+        let weights = fixtures_dir().join("model3").join("mlp.pt");
+        std::fs::copy(&weights, model_dir.join("2").join("model.pt")).expect("copy weights");
+        std::fs::write(model_dir.join("1").join("model.pt"), b"not a model").expect("write v1");
+        std::fs::write(
+            model_dir.join("config.pbtxt"),
+            r#"
+name: "mlp"
+platform: "pytorch_libtorch"
+max_batch_size: 10
+input [ { name: "INPUT__0" data_type: TYPE_FP32 dims: [ 16 ] } ]
+output [ { name: "OUTPUT__0" data_type: TYPE_FP32 dims: [ -1 ] } ]
+instance_group [ { count: 1 kind: KIND_CPU } ]
+"#,
+        )
+        .expect("write config.pbtxt");
+
+        let input_values: Vec<f32> = (0..16).map(|v| v as f32).collect();
+        let (expected_shape, expected_bytes) =
+            direct_forward_f32(&weights, &input_values, &[1, 16]);
+
+        let addr = spawn_triton_server_at(repository.clone(), "mlp").await;
+        let mut client = connect(addr).await;
+
+        let metadata = client
+            .model_metadata(ModelMetadataRequest {
+                name: "mlp".to_string(),
+                version: String::new(),
+            })
+            .await
+            .expect("metadata should succeed")
+            .into_inner();
+        assert_eq!(metadata.inputs[0].name, "INPUT__0");
+        assert_eq!(metadata.inputs[0].shape, vec![-1, 16]);
+        assert_eq!(metadata.outputs[0].name, "OUTPUT__0");
+
+        let response = client
+            .model_infer(ModelInferRequest {
+                model_name: "mlp".to_string(),
+                model_version: String::new(),
+                id: String::new(),
+                parameters: Default::default(),
+                inputs: vec![InferInputTensor {
+                    name: "INPUT__0".to_string(),
+                    datatype: FP32.to_string(),
+                    shape: vec![1, 16],
+                    parameters: Default::default(),
+                    contents: None,
+                }],
+                outputs: Vec::new(),
+                raw_input_contents: vec![f32_le_bytes(&input_values)],
+            })
+            .await
+            .expect("model_infer should succeed")
+            .into_inner();
+        assert_eq!(response.outputs[0].name, "OUTPUT__0");
+        assert_eq!(response.outputs[0].shape, expected_shape);
+        assert_eq!(response.raw_output_contents, vec![expected_bytes]);
+
+        let _ = std::fs::remove_dir_all(&repository);
     }
 
     /// Typed `fp32_contents` is accepted as an alternative to raw bytes and
@@ -889,11 +1028,6 @@ mod triton_e2e_tests {
         assert_eq!(meta.inputs[0].shape, vec![-1, 16]);
     }
 
-    /// `RepositoryIndex` lists every configured model as `READY` at version
-    /// `"1"`, in config order; `ready: true` changes nothing (everything nereid
-    /// serves is loaded). The one repository nereid serves is named after
-    /// `server.ml_backends_path`: naming it exactly is the same as naming
-    /// none, and any other name is `NotFound`.
     #[tokio::test]
     async fn repository_index_lists_configured_models() {
         assert!(fixtures_dir().join("model3").is_dir(), "model3 missing");
@@ -902,7 +1036,9 @@ mod triton_e2e_tests {
             server: ServerSection {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: ["multi", "model3"]
                 .map(|name| ModelConfig {
@@ -911,11 +1047,14 @@ mod triton_e2e_tests {
                     queue_capacity: 4,
                     backend: None,
                     signature: None,
+                    versions: None,
                 })
                 .to_vec(),
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let triton = TritonService::new(model_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -954,11 +1093,20 @@ mod triton_e2e_tests {
                     )
                 })
                 .collect();
-            assert_eq!(
-                entries,
-                vec![("multi", "1", "READY", ""), ("model3", "1", "READY", "")],
-                "repository_name={repository_name:?} ready={ready}: every configured model, in config order"
-            );
+            let loaded = [("multi", "1", "READY", ""), ("model3", "1", "READY", "")];
+            assert!(entries.starts_with(&loaded));
+            let unloaded = &entries[loaded.len()..];
+            if ready {
+                assert!(unloaded.is_empty());
+            } else {
+                assert!(unloaded.contains(&("pymul", "", "", "")));
+                assert!(
+                    unloaded.iter().all(|entry| entry.1.is_empty()
+                        && entry.2.is_empty()
+                        && entry.3.is_empty())
+                );
+                assert!(unloaded.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            }
         }
 
         let status = client
@@ -1156,7 +1304,7 @@ mod triton_e2e_tests {
     #[cfg(feature = "cxx")]
     #[tokio::test]
     async fn cxx_model_infer_returns_input_plus_one() {
-        use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+        use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
         assert!(
             fixtures_dir()
                 .join("cxxadd")
@@ -1171,7 +1319,9 @@ mod triton_e2e_tests {
             server: ServerSection {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: "cxxadd".to_string(),
@@ -1181,10 +1331,13 @@ mod triton_e2e_tests {
                 // nothing in the folder to detect it from.
                 backend: Some("cxx".to_string()),
                 signature: None,
+                versions: None,
             }],
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("cxx model should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("cxx model should build"),
+        );
         let triton = TritonService::new(model_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -1308,7 +1461,7 @@ mod triton_e2e_tests {
     #[tokio::test]
     #[ignore = "requires an NVIDIA GPU with CUDA/cuDNN"]
     async fn onnx_cuda_smoke() {
-        use crate::config::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
+        use crate::configuration::{ModelConfig, ModelDevice, ServerConfig, ServerSection};
         assert!(
             fixtures_dir().join("onnxadd").join("model.onnx").is_file(),
             "onnxadd fixture missing"
@@ -1317,7 +1470,9 @@ mod triton_e2e_tests {
             server: ServerSection {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
+                model_config_name: None,
             },
             models: vec![ModelConfig {
                 name: "onnxadd".to_string(),
@@ -1325,10 +1480,13 @@ mod triton_e2e_tests {
                 queue_capacity: 4,
                 backend: None,
                 signature: None,
+                versions: None,
             }],
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("cuda onnx model should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("cuda onnx model should build"),
+        );
         let triton = TritonService::new(model_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -1459,6 +1617,121 @@ mod triton_e2e_tests {
             outputs: Vec::new(),
             raw_input_contents: vec![bytes],
         }
+    }
+
+    #[tokio::test]
+    async fn repository_lifecycle_across_transports() {
+        use crate::proto::{ModelRepositoryParameter, model_repository_parameter::ParameterChoice};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn post(addr: SocketAddr, operation: &str, body: &str) -> String {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let path = format!("/v2/repository/models/model3/{operation}");
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).await.unwrap();
+            reply
+        }
+
+        let root = fixtures_dir();
+        let path =
+            std::env::temp_dir().join(format!("nereid-lifecycle-{}.yaml", std::process::id()));
+        std::fs::write(&path, format!("server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: multi}}]",root.display())).unwrap();
+        let config = crate::configuration::load_server_config(&path).unwrap();
+        let manager = Arc::new(ModelManager::from_config(&config, &path).unwrap());
+        let mut grpc = connect(serve_triton(manager.clone()).await).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = listener.local_addr().unwrap();
+        tokio::spawn(crate::http::serve_on(listener, manager));
+
+        let body = r#"{"parameters":{"queue_capacity":4}}"#;
+        assert!(post(http, "load", body).await.starts_with("HTTP/1.1 200"));
+        let index = grpc
+            .repository_index(RepositoryIndexRequest {
+                ready: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            index
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            ["multi", "model3"]
+        );
+        let request = infer_request("model3", vec![1, 16], vec![0; 64]);
+        let (_, expected) = direct_forward_f32(&root.join("model3/mlp.pt"), &[0.; 16], &[1, 16]);
+        assert_eq!(
+            grpc.model_infer(request.clone())
+                .await
+                .unwrap()
+                .into_inner()
+                .raw_output_contents,
+            vec![expected]
+        );
+        let mut load = RepositoryModelLoadRequest {
+            model_name: "model3".into(),
+            ..Default::default()
+        };
+        grpc.repository_model_load(load.clone()).await.unwrap();
+        load.parameters.insert(
+            "queue_capacity".into(),
+            ModelRepositoryParameter {
+                parameter_choice: Some(ParameterChoice::Int64Param(2)),
+            },
+        );
+        assert_eq!(
+            grpc.repository_model_load(load.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        grpc.repository_model_unload(RepositoryModelUnloadRequest {
+            model_name: "model3".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            grpc.model_infer(request).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        let index = grpc
+            .repository_index(RepositoryIndexRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        let entry = index.models.iter().find(|m| m.name == "model3").unwrap();
+        assert_eq!(
+            entry,
+            &ModelIndex {
+                name: "model3".into(),
+                ..Default::default()
+            }
+        );
+        let ready = grpc
+            .repository_index(RepositoryIndexRequest {
+                ready: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ready.models.len(), 1);
+        assert_eq!(ready.models[0].name, "multi");
+        grpc.repository_model_load(load).await.unwrap();
+        assert!(post(http, "load", body).await.starts_with("HTTP/1.1 409"));
+        assert!(post(http, "unload", body).await.starts_with("HTTP/1.1 400"));
+        assert!(post(http, "unload", "").await.starts_with("HTTP/1.1 200"));
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A model whose output shape contradicts its declared `output_shape` is
@@ -2105,7 +2378,7 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
     // Versioning
     // ---------------------------------------------------------------------
 
-    /// The implicit version "1" and an empty selector are servable; any other
+    /// For an unversioned model, "1" and an empty selector are servable; any other
     /// version is NotFound on infer/metadata and not-ready on ModelReady.
     #[tokio::test]
     async fn model_versioning_only_version_one() {
@@ -2158,6 +2431,379 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
             .await
             .expect_err("bad version infer");
         assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    }
+
+    // ---------------------------------------------------------------------
+    // Model versions
+    // ---------------------------------------------------------------------
+
+    /// A Python model folder at `dir` for one version: it takes `width` floats
+    /// and answers with `width` copies of `marker`, after sleeping `sleep`
+    /// seconds. Each version gets its own width and marker, so a response
+    /// shows which version produced it and each version has its own contract.
+    fn write_version(dir: &Path, width: usize, marker: f32, sleep: f32) {
+        std::fs::create_dir_all(dir).expect("create version dir");
+        std::fs::write(dir.join("requirements.txt"), b"\n").expect("requirements");
+        std::fs::write(
+            dir.join("model_inference.textproto"),
+            format!("input_shape: [{width}]\noutput_shape: [{width}]\n"),
+        )
+        .expect("textproto");
+        std::fs::write(
+            dir.join("main.py"),
+            format!(
+                "import os, struct, sys, time\n\
+                 n = len(sys.stdin.buffer.read()) // 4\n\
+                 time.sleep({sleep})\n\
+                 with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:\n\
+                 \x20   f.write(('float32 ' + os.environ['NEREID_INPUT_SHAPE'] + '\\n').encode('utf-8'))\n\
+                 \x20   f.write(struct.pack('<%df' % n, *([{marker}] * n)))\n"
+            ),
+        )
+        .expect("main.py");
+    }
+
+    /// A repository with one model, `m`, in three versions: the model at the
+    /// folder root (version 1, width 2), `2/` (width 3) and `3/` (width 4).
+    /// Version `v` answers with `v.0` in every element.
+    fn versioned_repository(tag: &str, sleep: f32) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let repository = std::env::temp_dir().join(format!("nereid-versions-{tag}-{nanos}"));
+        let model = repository.join("m");
+        write_version(&model, 2, 1.0, sleep);
+        write_version(&model.join("2"), 3, 2.0, sleep);
+        write_version(&model.join("3"), 4, 3.0, sleep);
+        repository
+    }
+
+    fn versioned_config(
+        repository: &Path,
+        versions: Option<Vec<u64>>,
+        queue_capacity: usize,
+    ) -> ServerConfig {
+        ServerConfig {
+            server: ServerSection {
+                bind_addr: "127.0.0.1:0".to_string(),
+                ml_backends_path: repository.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
+                http_addr: None,
+                model_config_name: None,
+            },
+            models: vec![ModelConfig {
+                name: "m".to_string(),
+                device: ModelDevice::Cpu,
+                queue_capacity,
+                backend: None,
+                signature: None,
+                versions,
+            }],
+        }
+    }
+
+    async fn spawn_versioned(
+        repository: &Path,
+        versions: Option<Vec<u64>>,
+        queue_capacity: usize,
+    ) -> (SocketAddr, Arc<ModelManager>) {
+        let config = versioned_config(repository, versions, queue_capacity);
+        let manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
+        (serve_triton(manager.clone()).await, manager)
+    }
+
+    /// A request for `version` of `m` (empty: no selector) carrying `width`
+    /// floats.
+    fn version_request(version: &str, width: usize) -> ModelInferRequest {
+        let mut request = infer_request("m", vec![width as i64], f32_le_bytes(&vec![0.0; width]));
+        request.model_version = version.to_string();
+        request
+    }
+
+    /// The (model, version) rows a `RepositoryIndex` reports as ready.
+    async fn ready_index(
+        client: &mut GrpcInferenceServiceClient<tonic::transport::Channel>,
+    ) -> Vec<(String, String)> {
+        client
+            .repository_index(RepositoryIndexRequest {
+                repository_name: String::new(),
+                ready: true,
+            })
+            .await
+            .expect("repository_index")
+            .into_inner()
+            .models
+            .into_iter()
+            .map(|m| (m.name, m.version))
+            .collect()
+    }
+
+    /// With versions 1, 2 and 3 in the repository and no `versions` list, only
+    /// the highest is loaded: it answers unversioned requests, and the others
+    /// are reported as not loaded.
+    #[tokio::test]
+    async fn only_the_latest_version_is_loaded_by_default() {
+        let repository = versioned_repository("latest", 0.0);
+        let (addr, manager) = spawn_versioned(&repository, None, 4).await;
+        let mut client = connect(addr).await;
+
+        assert_eq!(manager.loaded_versions("m"), [3]);
+        assert_eq!(
+            ready_index(&mut client).await,
+            [("m".to_string(), "3".to_string())]
+        );
+
+        let response = client
+            .model_infer(version_request("", 4))
+            .await
+            .expect("unversioned infer")
+            .into_inner();
+        assert_eq!(response.model_version, "3", "the version that ran");
+        assert_eq!(response.raw_output_contents, vec![f32_le_bytes(&[3.0; 4])]);
+
+        let status = client
+            .model_infer(version_request("1", 2))
+            .await
+            .expect_err("version 1 is on disk but not loaded");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+        assert!(
+            status.message().contains("version '1'") && status.message().contains("not loaded"),
+            "{}",
+            status.message()
+        );
+
+        for (version, want) in [("", true), ("3", true), ("1", false), ("2", false)] {
+            let ready = client
+                .model_ready(ModelReadyRequest {
+                    name: "m".to_string(),
+                    version: version.to_string(),
+                })
+                .await
+                .expect("model_ready")
+                .into_inner()
+                .ready;
+            assert_eq!(ready, want, "version {version:?} readiness");
+        }
+
+        let _ = std::fs::remove_dir_all(&repository);
+    }
+
+    /// With `versions: [1, 2]` exactly those are served, each against its own
+    /// contract: an unversioned request runs 2, an explicit one runs the
+    /// version it names, and version 3 stays unloaded. Covers unary and
+    /// streaming inference, metadata, readiness, the index and the metrics.
+    #[tokio::test]
+    async fn listed_versions_are_served_side_by_side() {
+        let repository = versioned_repository("listed", 0.0);
+        let (addr, manager) = spawn_versioned(&repository, Some(vec![2, 1]), 4).await;
+        let mut client = connect(addr).await;
+
+        assert_eq!(manager.loaded_versions("m"), [1, 2]);
+        // What the native Checkpoint surface (which has no selector) uses.
+        assert_eq!(manager.lookup("m").expect("loaded").version, 2);
+        assert_eq!(
+            ready_index(&mut client).await,
+            [
+                ("m".to_string(), "1".to_string()),
+                ("m".to_string(), "2".to_string())
+            ]
+        );
+
+        // Unary: the selector picks the version, and the response names it.
+        for (selector, width, ran) in [("", 3, 2.0f32), ("2", 3, 2.0), ("1", 2, 1.0)] {
+            let response = client
+                .model_infer(version_request(selector, width))
+                .await
+                .unwrap_or_else(|status| panic!("version {selector:?}: {status:?}"))
+                .into_inner();
+            assert_eq!(response.model_version, (ran as u64).to_string());
+            assert_eq!(response.outputs[0].shape, vec![width as i64]);
+            assert_eq!(
+                response.raw_output_contents,
+                vec![f32_le_bytes(&vec![ran; width])],
+                "version {selector:?} output"
+            );
+        }
+
+        // The request is validated against the version it resolves to: version
+        // 1's shape is wrong for an unversioned request, which runs version 2.
+        let status = client
+            .model_infer(version_request("", 2))
+            .await
+            .expect_err("version 1's shape sent to version 2");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+
+        // Metadata describes the selected version and lists every loaded one.
+        for (selector, width) in [("", 3i64), ("2", 3), ("1", 2)] {
+            let metadata = client
+                .model_metadata(ModelMetadataRequest {
+                    name: "m".to_string(),
+                    version: selector.to_string(),
+                })
+                .await
+                .unwrap_or_else(|status| panic!("metadata {selector:?}: {status:?}"))
+                .into_inner();
+            assert_eq!(metadata.versions, ["1", "2"]);
+            assert_eq!(
+                metadata.inputs[0].shape,
+                vec![width],
+                "version {selector:?}"
+            );
+        }
+
+        // Version 3 is in the repository but was not selected.
+        let status = client
+            .model_metadata(ModelMetadataRequest {
+                name: "m".to_string(),
+                version: "3".to_string(),
+            })
+            .await
+            .expect_err("version 3 metadata");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+        assert!(
+            status.message().contains("version '3'") && status.message().contains("loaded: 1, 2"),
+            "{}",
+            status.message()
+        );
+        for (version, want) in [
+            ("", true),
+            ("1", true),
+            ("2", true),
+            ("3", false),
+            ("02", false),
+        ] {
+            let ready = client
+                .model_ready(ModelReadyRequest {
+                    name: "m".to_string(),
+                    version: version.to_string(),
+                })
+                .await
+                .expect("model_ready")
+                .into_inner()
+                .ready;
+            assert_eq!(ready, want, "version {version:?} readiness");
+        }
+
+        // Streaming: each request in the stream resolves its own version.
+        let requests = vec![
+            version_request("1", 2),
+            version_request("", 3),
+            version_request("3", 4),
+            version_request("2", 3),
+        ];
+        let mut stream = client
+            .model_stream_infer(tokio_stream::iter(requests))
+            .await
+            .expect("stream")
+            .into_inner();
+        let mut seen = Vec::new();
+        while let Some(response) = stream.message().await.expect("stream message") {
+            seen.push(match response.infer_response {
+                Some(infer) => Ok((infer.model_version, infer.raw_output_contents)),
+                None => Err(response.error_message),
+            });
+        }
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0],
+            Ok(("1".to_string(), vec![f32_le_bytes(&[1.0; 2])]))
+        );
+        assert_eq!(
+            seen[1],
+            Ok(("2".to_string(), vec![f32_le_bytes(&[2.0; 3])]))
+        );
+        let unloaded = seen[2].as_ref().expect_err("version 3 is not loaded");
+        assert!(unloaded.contains("not loaded"), "{unloaded}");
+        assert_eq!(
+            seen[3],
+            Ok(("2".to_string(), vec![f32_le_bytes(&[2.0; 3])]))
+        );
+
+        // Each version is accounted under its own `version` label: version 1
+        // served one unary and one streamed request, version 2 two and two.
+        let text = manager.metrics().render();
+        let success = |version: &str| {
+            metric(
+                &text,
+                "nv_inference_request_success",
+                &format!("model=\"m\",version=\"{version}\""),
+            )
+        };
+        assert_eq!(success("1"), 2);
+        assert_eq!(success("2"), 4);
+        assert!(!text.contains("version=\"3\""), "version 3 has no series");
+
+        let _ = std::fs::remove_dir_all(&repository);
+    }
+
+    /// `queue_capacity` bounds the model, not each version: with capacity 1,
+    /// concurrent requests to two different versions cannot both run.
+    #[tokio::test]
+    async fn versions_share_one_permit_pool() {
+        let repository = versioned_repository("permits", 1.0);
+        let (addr, _manager) = spawn_versioned(&repository, Some(vec![1, 2]), 1).await;
+
+        let to_one = async {
+            let mut client = connect(addr).await;
+            client.model_infer(version_request("1", 2)).await
+        };
+        let to_two = async {
+            let mut client = connect(addr).await;
+            client.model_infer(version_request("2", 3)).await
+        };
+        let (a, b) = tokio::join!(to_one, to_two);
+        let ok = [&a, &b].iter().filter(|r| r.is_ok()).count();
+        let exhausted = [&a, &b]
+            .iter()
+            .filter(|r| {
+                r.as_ref()
+                    .is_err_and(|status| status.code() == tonic::Code::ResourceExhausted)
+            })
+            .count();
+        assert_eq!(ok, 1, "exactly one request should run: {a:?} {b:?}");
+        assert_eq!(exhausted, 1, "the other is shed: {a:?} {b:?}");
+
+        let _ = std::fs::remove_dir_all(&repository);
+    }
+
+    /// A listed version that is missing, or that cannot be loaded, fails the
+    /// whole model rather than serving the versions that did load.
+    #[test]
+    fn a_selected_version_that_cannot_load_fails_startup() {
+        let repository = versioned_repository("broken", 0.0);
+        let build = |versions: Vec<u64>| {
+            ModelManager::from_config(
+                &versioned_config(&repository, Some(versions), 1),
+                std::path::Path::new("nereid.yaml"),
+            )
+            .map(|_| ())
+        };
+
+        let status = build(vec![3, 4]).expect_err("version 4 is not in the repository");
+        assert!(
+            status.message().contains("version 4"),
+            "{}",
+            status.message()
+        );
+
+        // Version 2's contract no longer declares the output a Python model
+        // needs, so loading it fails even though version 3 is fine.
+        std::fs::write(
+            repository
+                .join("m")
+                .join("2")
+                .join("model_inference.textproto"),
+            "input_shape: [3]\n",
+        )
+        .expect("break version 2");
+        let status = build(vec![2, 3]).expect_err("version 2 cannot load");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+
+        let _ = std::fs::remove_dir_all(&repository);
     }
 
     // ---------------------------------------------------------------------

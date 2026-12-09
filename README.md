@@ -27,7 +27,7 @@ are still written against nereid's own contracts (a `.pt` file or a `main.py`).
 
 **Implemented RPCs:** `ServerLive`, `ServerReady`, `ModelReady`, `ServerMetadata`,
 `ModelMetadata`, unary `ModelInfer`, streaming `ModelStreamInfer`, and `RepositoryIndex` (every
-configured model, version `"1"`, state `READY`; the one repository is named after
+repository model by default, loaded models only with `ready: true`; the one repository is named after
 `server.ml_backends_path`, and `repository_name` may be empty or that name). Both backends are
 servable:
 - **Rust `.pt`** — single-tensor and multi-tensor (nested `input {}`/`output {}` blocks in
@@ -42,8 +42,10 @@ servable:
   contract the native `Nereid/Checkpoint` path uses); byte-passthrough over any fixed-width
   KServe dtype.
 
-The request datatype must match the model's declared `data_type` (default `FP32`). nereid
-serves a single implicit model version, `"1"`. **Not implemented (deferred):** Rust
+The request datatype must match the model's declared `data_type` (default `FP32`). A model
+may be served in several versions, selected per request with `model_version` (empty: the highest
+loaded; a model without version directories is version `"1"`) — see
+[Model versions](docs/model-versions.md). **Not implemented (deferred):** Rust
 `UINT16/32/64` and `BYTES`; the HTTP/REST `/v2` mirror and the model load/unload, config and
 statistics RPCs.
 
@@ -63,8 +65,8 @@ python scripts/triton_compat_check.py --url 127.0.0.1:50051 \
 
 ## Server behavior
 - `Nereid/HealthCheck` returns status `ok`.
-- `Nereid/ViewModels` returns model names configured in `nereid.yaml`.
-- `Nereid/Checkpoint` only accepts `model_name` values configured in `nereid.yaml`. The server
+- `Nereid/ViewModels` returns the currently loaded model names.
+- `Nereid/Checkpoint` only accepts currently loaded models. The server
   detects each model's backend kind from its folder contents (or from an explicit `backend` in
   `nereid.yaml`):
   - `main.py` + `requirements.txt` -> runs `main.py` in that model's venv, streams its
@@ -79,7 +81,7 @@ python scripts/triton_compat_check.py --url 127.0.0.1:50051 \
   Triton's `nv_inference_*` names and labels — see [Prometheus metrics](#prometheus-metrics) —
   and the KServe v2 health endpoints for Kubernetes probes: `/v2/health/live`,
   `/v2/health/ready` (`200` once up; every model is loaded before the server listens), and
-  `/v2/models/<name>/ready` (`200` for a configured model, else `400`).
+  `/v2/models/<name>/ready` (`200` for an active model, else `400`).
 
 ## Prometheus metrics
 nereid exports Triton's **inference request** metrics — `nv_inference_request_success`,
@@ -110,6 +112,11 @@ Each model must be a folder under `<server.ml_backends_path>/<model_name>/` with
 OR
 - `model_inference.textproto` (for Rust `.pt` inference models)
 - `.pt` model
+
+A folder from a Triton model repository — `config.pbtxt` plus numbered version directories
+(`1/model.onnx`, ...) and no `model_inference.textproto` — is also served as it stands, for the
+ONNX, TorchScript and TensorFlow SavedModel platforms. See
+[Model repository layouts](docs/model-repository.md).
 
 By default the backend is auto-detected: a Python model by `main.py` + `requirements.txt`,
 a Rust model by `model_inference.textproto` + a `.pt` file. If a folder matches both or
@@ -302,12 +309,14 @@ cp nereid.yaml.example nereid.yaml
 `nereid.yaml` is ignored by Git so each developer can keep local model and device settings.
 
 It is required because the server uses it to:
-- decide which models are exposed via gRPC (`ViewModels` and `Checkpoint`)
+- select the models loaded eagerly at startup (at least one is required)
 - choose execution device per model (`cpu`, `cuda`, or `cuda:<index>` on multi-GPU systems)
 - size each model request queue (`queue_capacity`)
 - choose the server bind address (`server.bind_addr`)
 - optionally serve HTTP — Prometheus `/metrics` and `/v2/health/*` probes (`server.http_addr`; omitted = off)
 - find model folders (`server.ml_backends_path`)
+
+Listener addresses and the repository root are fixed at startup. Loading an inactive name rereads the YAML defaults and matching model entry, even when the model was staged after startup. For each of `device` and `queue_capacity`, an explicit load parameter takes precedence over the model entry, then `server.model_defaults`, then the built-in values of `cpu` and `1`. Either field may be omitted. Capacity must be a positive integer. Request overrides last until unload. Restart loads only the YAML list. See [Runtime model loading](docs/runtime-model-loading.md).
 
 Example (`nereid.yaml.example`):
 ```yaml

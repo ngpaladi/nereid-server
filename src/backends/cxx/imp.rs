@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use tonic::Status;
 
 use crate::backend::{Backend, ComputeClock, Contract, Tensor};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 pub struct CxxBackend {
     // `cxx_models::CxxModel` is `Send` but not `Sync`; the `Mutex` serializes
@@ -22,11 +22,11 @@ impl CxxBackend {
     pub fn load(
         model_dir: &Path,
         model_cfg: &ModelConfig,
-    ) -> Result<(Box<dyn Backend>, Contract), Status> {
-        let contract = Contract::parse(model_dir)?;
+        contract: &Contract,
+    ) -> Result<Box<dyn Backend>, Status> {
         if !contract.has_input() {
             return Err(Status::failed_precondition(format!(
-                "C++ model '{}' must declare input_shape in model_inference.textproto",
+                "C++ model '{}' must declare an input in its contract",
                 model_cfg.name
             )));
         }
@@ -40,12 +40,9 @@ impl CxxBackend {
             ))
         })?;
 
-        Ok((
-            Box::new(CxxBackend {
-                model: Mutex::new(model),
-            }),
-            contract,
-        ))
+        Ok(Box::new(CxxBackend {
+            model: Mutex::new(model),
+        }))
     }
 }
 

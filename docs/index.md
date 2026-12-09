@@ -25,6 +25,10 @@ ones you want.
   add one of your own.
 - **[Model contract](model-contract.md)** — what goes in a model folder, what
   `model_inference.textproto` says, the batching rules, and the subprocess tensor contract.
+- **[Model repository layouts](model-repository.md)** — serving an existing Triton model
+  repository (`config.pbtxt` and version directories) as it stands.
+- **[Model versions](model-versions.md)** — keeping several versions of a model in its folder,
+  choosing which are loaded, and selecting one per request.
 - **[KServe v2 compatibility](triton.md)** — how nereid speaks KServe v2 on the wire, which RPCs
   are implemented, and how to check that for yourself.
 - **[Prometheus metrics](metrics.md)** — Triton's inference request metrics, served on `/metrics`,
@@ -40,6 +44,7 @@ ones you want.
   requests it will hold at once. If a model isn't in the config, it isn't served.
 - **Folder-per-model.** Every model is a directory under `server.ml_backends_path`, and the server
   works out its backend from what's in the folder (or from an explicit `backend:` in the config).
+  A Triton-style folder (`config.pbtxt` plus version directories) is served as it stands.
 - **Speaks the KServe v2 standard.** The `inference.GRPCInferenceService` surface is vendored from
   the KServe v2 spec, so what goes over the wire is byte-compatible with any client of it. See
   [KServe v2 compatibility](triton.md).
