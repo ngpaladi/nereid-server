@@ -9,6 +9,10 @@ response-cache metrics, and its opt-in latency summaries and histograms are not.
 
 ## Enabling
 
+Metrics are compiled in by default. A server built without the `metrics` Cargo feature
+(`./build.sh --no-metrics`) keeps no counters and serves no `/metrics` route — see
+[compile-time options](building.md#compile-time-options).
+
 Set `server.http_addr`; when it is absent no HTTP is served. It must differ from
 `server.bind_addr`, which speaks gRPC. Triton's convention is port `8002`. The same address also
 serves the [KServe v2 health endpoints](triton.md#http-health-endpoints) for Kubernetes probes.

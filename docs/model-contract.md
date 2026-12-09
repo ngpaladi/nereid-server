@@ -93,9 +93,11 @@ A model that exits `0` without writing a valid output tensor has broken the cont
 request fails. Exiting cleanly is not the same as having produced an answer, and the server would
 otherwise have nothing to send back.
 
+Each load of an inactive name reads the contract from its resolved model directory. Requests admitted before unload keep their backend and parsed contract through completion. A later load can serve a different contract under the same name. Keep the old artifacts available until those requests finish. See [Runtime model loading](runtime-model-loading.md#replace-or-retire-a-model).
+
 ## `nereid.yaml`
 
-`nereid.yaml` is loaded at startup from the repository root. It selects which models are exposed,
+`nereid.yaml` is loaded at startup from the repository root. It selects the startup models,
 each model's device and queue size, and the server bind address:
 
 ```yaml

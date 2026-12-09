@@ -16,14 +16,16 @@ pub(crate) mod native_common;
 // registry below, so nothing here enumerates them.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tonic::Status;
 
-use crate::config::{ModelConfig, ServerConfig};
+use crate::config::{
+    ModelConfig, ModelSettings, ServerConfig, load_server_config, validate_capacity,
+};
 use crate::metrics::{ComputeTimes, InferenceMetrics, PendingSlot, RequestTimer};
 use crate::proto::{CheckpointResponse, TensorChunk};
 
@@ -73,13 +75,18 @@ impl ComputeClock {
     /// The inputs are ready and the model is about to execute: the end of
     /// `compute_input`.
     pub fn infer_begins(&mut self) {
-        self.infer_began = Some(Instant::now());
+        // The marks feed only the metrics; without them, skip the clock read.
+        if cfg!(feature = "metrics") {
+            self.infer_began = Some(Instant::now());
+        }
     }
 
     /// The model has executed and its outputs are about to be extracted: the
     /// start of `compute_output`.
     pub fn infer_ends(&mut self) {
-        self.infer_ended = Some(Instant::now());
+        if cfg!(feature = "metrics") {
+            self.infer_ended = Some(Instant::now());
+        }
     }
 
     /// Stop the clock (`infer` has returned) and split the run.
@@ -127,9 +134,11 @@ pub trait Backend: Send + Sync {
     }
 }
 
-struct ModelEntry {
+pub struct ModelEntry {
+    config: ModelConfig,
+    pub metrics: Arc<crate::metrics::ModelMetrics>,
     backend: Arc<dyn Backend>,
-    contract: Contract,
+    pub contract: Contract,
     permits: Arc<Semaphore>,
 }
 
@@ -138,18 +147,99 @@ pub struct ModelManager {
     /// `server.ml_backends_path`, verbatim (not canonicalized), which is what
     /// a client names in a `RepositoryIndex` request.
     repository_name: String,
-    model_names: Vec<String>,
-    entries: HashMap<String, ModelEntry>,
+    root: PathBuf,
+    yaml_path: PathBuf,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+    active: std::sync::RwLock<ActiveModels>,
     /// Per-model Prometheus counters, shared with the `/metrics` endpoint.
     metrics: Arc<InferenceMetrics>,
+}
+
+struct ActiveModels {
+    model_names: Vec<String>,
+    entries: HashMap<String, Arc<ModelEntry>>,
 }
 
 fn model_log(msg: &str) {
     println!("[nereid-server] {msg}");
 }
 
+fn validate_name(name: &str) -> Result<(), Status> {
+    if name.trim().is_empty()
+        || name.contains(['/', '\\'])
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err(Status::invalid_argument(
+            "model name must be one normal path component",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn model_names_are_single_components() {
+    for invalid in ["", " ", ".", "..", "/a", "a/b", "a/", "a\\b"] {
+        assert!(validate_name(invalid).is_err(), "{invalid:?}");
+    }
+    assert!(validate_name("model.v1").is_ok());
+}
+
+fn prepare_model(
+    ml_backends_dir: &Path,
+    model_cfg: &ModelConfig,
+    metrics: &InferenceMetrics,
+) -> Result<ModelEntry, Status> {
+    validate_name(&model_cfg.name)?;
+    let model_dir =
+        std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
+            Status::new(
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    tonic::Code::NotFound
+                } else {
+                    tonic::Code::FailedPrecondition
+                },
+                format!(
+                    "failed to resolve model directory for '{}' under '{}': {err}",
+                    model_cfg.name,
+                    ml_backends_dir.display()
+                ),
+            )
+        })?;
+    if !model_dir.starts_with(ml_backends_dir) || model_dir == ml_backends_dir {
+        return Err(Status::invalid_argument(
+            "model directory must be inside the repository",
+        ));
+    }
+    if !model_dir.is_dir() {
+        return Err(Status::failed_precondition(format!(
+            "configured model '{}' is not a directory under '{}'",
+            model_cfg.name,
+            ml_backends_dir.display()
+        )));
+    }
+
+    let registration = detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
+    let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
+    model_log(&format!(
+        "loaded model={} backend={} version={}",
+        model_cfg.name, registration.name, registration.version
+    ));
+
+    Ok(ModelEntry {
+        config: model_cfg.clone(),
+        metrics: metrics.register(&model_cfg.name),
+        backend: Arc::from(backend),
+        contract,
+        permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
+    })
+}
+
 impl ModelManager {
-    pub fn from_config(config: &ServerConfig) -> Result<Self, Status> {
+    pub fn from_config(config: &ServerConfig, yaml_path: &Path) -> Result<Self, Status> {
         let ml_backends_dir =
             std::fs::canonicalize(&config.server.ml_backends_path).map_err(|err| {
                 Status::failed_precondition(format!(
@@ -164,51 +254,91 @@ impl ModelManager {
             )));
         }
 
+        let metrics = Arc::new(InferenceMetrics::default());
         let mut model_names = Vec::with_capacity(config.models.len());
         let mut entries = HashMap::with_capacity(config.models.len());
         for model_cfg in &config.models {
-            let model_dir =
-                std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
-                    Status::failed_precondition(format!(
-                        "failed to resolve model directory for '{}' under '{}': {err}",
-                        model_cfg.name,
-                        ml_backends_dir.display()
-                    ))
-                })?;
-            if !model_dir.is_dir() {
-                return Err(Status::failed_precondition(format!(
-                    "configured model '{}' is not a directory under '{}'",
-                    model_cfg.name,
-                    ml_backends_dir.display()
-                )));
-            }
-
-            let registration =
-                detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
-            let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
-            model_log(&format!(
-                "loaded model={} backend={} version={}",
-                model_cfg.name, registration.name, registration.version
-            ));
-
+            let entry = prepare_model(&ml_backends_dir, model_cfg, &metrics)?;
             model_names.push(model_cfg.name.clone());
-            entries.insert(
-                model_cfg.name.clone(),
-                ModelEntry {
-                    backend: Arc::from(backend),
-                    contract,
-                    permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
-                },
-            );
+            entries.insert(model_cfg.name.clone(), Arc::new(entry));
         }
 
-        let metrics = Arc::new(InferenceMetrics::new(model_names.iter().cloned()));
         Ok(Self {
+            root: ml_backends_dir,
+            yaml_path: std::path::absolute(yaml_path)
+                .map_err(|err| Status::internal(err.to_string()))?,
+            lifecycle: Default::default(),
             repository_name: config.server.ml_backends_path.clone(),
-            model_names,
-            entries,
+            active: std::sync::RwLock::new(ActiveModels {
+                model_names,
+                entries,
+            }),
             metrics,
         })
+    }
+
+    pub async fn load(
+        self: &Arc<Self>,
+        name: String,
+        settings: ModelSettings,
+    ) -> Result<(), Status> {
+        validate_name(&name)?;
+        if let Some(capacity) = settings.queue_capacity {
+            validate_capacity(capacity).map_err(Status::invalid_argument)?;
+        }
+        let guard = self.lifecycle.clone().lock_owned().await;
+        if let Ok(entry) = self.lookup(&name) {
+            let conflict = if settings.device.is_some_and(|v| v != entry.config.device) {
+                Some("device")
+            } else if settings
+                .queue_capacity
+                .is_some_and(|v| v != entry.config.queue_capacity)
+            {
+                Some("queue_capacity")
+            } else {
+                None
+            };
+            return match conflict {
+                Some(field) => Err(Status::failed_precondition(format!(
+                    "{field} differs for loaded model '{name}'; unload it before reloading"
+                ))),
+                None => Ok(()),
+            };
+        }
+
+        let manager = self.clone();
+        // The worker owns the guard through publication, even if the caller disconnects.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let config = load_server_config(&manager.yaml_path).map_err(|e| {
+                Status::failed_precondition(format!("cannot read model settings: {e}"))
+            })?;
+            let mut model = config
+                .models
+                .into_iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| config.server.default_model(name.clone()));
+            settings.apply(&mut model);
+            let entry = prepare_model(&manager.root, &model, &manager.metrics)?;
+            let mut active = manager.active.write().unwrap();
+            active.entries.insert(name.clone(), Arc::new(entry));
+            active.model_names.push(name);
+            Ok(())
+        })
+        .await
+        .map_err(|e| Status::internal(format!("load worker failed: {e}")))?
+    }
+
+    pub async fn unload(&self, name: &str) -> Result<(), Status> {
+        validate_name(name)?;
+        let _guard = self.lifecycle.lock().await;
+        let removed = {
+            let mut active = self.active.write().unwrap();
+            active.model_names.retain(|n| n != name);
+            active.entries.remove(name)
+        };
+        drop(removed);
+        Ok(())
     }
 
     /// The name of the one model repository nereid serves: the configured
@@ -218,38 +348,69 @@ impl ModelManager {
     }
 
     pub fn configured_models(&self) -> Vec<String> {
-        self.model_names.clone()
+        self.active.read().unwrap().model_names.clone()
+    }
+
+    /// Discover repository directories, including in-repository symlinks accepted by load.
+    pub async fn repository_models(&self) -> Result<Vec<String>, Status> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&root)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if validate_name(&name).is_err() {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    let target = match entry.path().canonicalize() {
+                        Ok(path) => path,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if target == root || !target.starts_with(&root) || !target.is_dir() {
+                        continue;
+                    }
+                } else if !kind.is_dir() {
+                    continue;
+                }
+                names.push(name);
+            }
+            names.sort_unstable();
+            Ok(names)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("repository index worker failed: {err}")))?
+        .map_err(|err| Status::internal(format!("cannot list model repository: {err}")))
     }
 
     /// The Prometheus registry every request is accounted in.
+    #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> &Arc<InferenceMetrics> {
         &self.metrics
     }
 
-    /// Open the metrics accounting for one request to `model_name`. Call it as
-    /// soon as the request has named a configured model and an available
-    /// version, before building its inputs, so `compute_input` and validation
-    /// failures are attributed.
-    pub fn begin_request(&self, model_name: &str) -> Result<RequestTimer, Status> {
-        self.metrics.begin(model_name).ok_or_else(|| {
-            Status::not_found(format!(
-                "model '{model_name}' is not configured in nereid.yaml"
-            ))
-        })
-    }
-
     pub fn is_configured(&self, model_name: &str) -> bool {
-        self.entries.contains_key(model_name)
+        self.active.read().unwrap().entries.contains_key(model_name)
     }
 
-    /// The model's tensor contract, for request validation and metadata.
-    pub fn contract(&self, model_name: &str) -> Option<&Contract> {
-        self.entries.get(model_name).map(|e| &e.contract)
+    pub fn lookup(&self, name: &str) -> Result<Arc<ModelEntry>, Status> {
+        self.active
+            .read()
+            .unwrap()
+            .entries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("model '{name}' is not loaded")))
     }
+}
 
-    /// The Triton platform string for the model.
-    pub fn platform(&self, model_name: &str) -> Option<&'static str> {
-        self.entries.get(model_name).map(|e| e.backend.platform())
+impl ModelEntry {
+    pub fn platform(&self) -> &'static str {
+        self.backend.platform()
     }
 
     /// Run one inference. Inputs must already be validated and in the model's
@@ -265,20 +426,15 @@ impl ModelManager {
         inputs: Vec<Tensor>,
         timer: &mut RequestTimer,
     ) -> Result<Vec<Tensor>, Status> {
-        let entry = self.entries.get(model_name).ok_or_else(|| {
-            Status::not_found(format!(
-                "model '{model_name}' is not configured in nereid.yaml"
-            ))
-        })?;
-        let _permit = entry
+        let permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("model queue full, retry later"))?;
-        let batch = inference_count(&entry.contract, &inputs);
-        let backend = entry.backend.clone();
+        let batch = inference_count(&self.contract, &inputs);
+        let backend = self.backend.clone();
         let name = model_name.to_string();
-        let execution = run_backend(backend, inputs, timer.take_pending()).await;
+        let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
         let result = match execution {
             Ok(execution) => {
                 timer.executed(execution.queued, execution.compute, batch);
@@ -304,35 +460,24 @@ impl ModelManager {
     /// over `timer` and ends it when the stream does: `done` with exit code 0
     /// is a success, anything else a failure.
     pub fn checkpoint(
-        &self,
+        self: Arc<Self>,
         model_name: &str,
         input: Option<Tensor>,
         mut timer: RequestTimer,
     ) -> Result<CheckpointStream, Status> {
-        let entry = match self.entries.get(model_name) {
-            Some(entry) => entry,
-            None => {
-                let status = Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ));
-                timer.fail(&status);
-                return Err(status);
-            }
-        };
-        let batch = inference_count(&entry.contract, input.as_slice());
+        let batch = inference_count(&self.contract, input.as_slice());
         if let Some(stream) =
-            entry
-                .backend
-                .checkpoint_stream(model_name, input.clone(), &entry.contract)
+            self.backend
+                .checkpoint_stream(model_name, input.clone(), &self.contract)
         {
             // This path takes no permit: the backend starts the moment the
             // stream exists, so the request stops awaiting execution here.
             drop(timer.take_pending());
-            return Ok(record_stream(stream, timer, batch));
+            return Ok(record_stream(stream, timer, batch, self));
         }
         // Default: run inference and stream the single output tensor.
-        let backend = entry.backend.clone();
-        let permits = entry.permits.clone();
+        let backend = self.backend.clone();
+        let permits = self.permits.clone();
         let name = model_name.to_string();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<CheckpointResponse, Status>>(64);
         tokio::spawn(async move {
@@ -352,8 +497,7 @@ impl ModelManager {
                 }
             };
             let inputs = input.into_iter().collect::<Vec<_>>();
-            let execution = run_backend(backend, inputs, timer.take_pending()).await;
-            drop(permit);
+            let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
             let outputs = match execution {
                 Ok(execution) => {
                     timer.executed(execution.queued, execution.compute, batch);
@@ -411,9 +555,11 @@ async fn run_backend(
     backend: Arc<dyn Backend>,
     inputs: Vec<Tensor>,
     pending: Option<PendingSlot>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Execution, Status> {
     let queued_at = Instant::now();
     let (started, compute, result) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut clock = ComputeClock::start();
         let started = clock.started;
         // Execution begins here: the request is no longer awaiting one.
@@ -436,11 +582,17 @@ async fn run_backend(
 /// `compute_infer`; a terminal `done` with exit code 0 is a success, a non-zero
 /// exit or an error status a backend failure, and a client that stops reading
 /// a cancellation.
-fn record_stream(inner: CheckpointStream, mut timer: RequestTimer, batch: u64) -> CheckpointStream {
+fn record_stream(
+    inner: CheckpointStream,
+    mut timer: RequestTimer,
+    batch: u64,
+    entry: Arc<ModelEntry>,
+) -> CheckpointStream {
     let started = Instant::now();
     let mut inner = inner.into_inner();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<CheckpointResponse, Status>>(64);
     tokio::spawn(async move {
+        let _entry = entry;
         let mut outcome: Option<Result<(), Status>> = None;
         while let Some(item) = inner.recv().await {
             match &item {
@@ -661,7 +813,9 @@ pub(crate) fn missing_feature(model_name: &str, what: &str, feature: &str) -> St
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, ComputeClock, ComputeTimes, Tensor, detect_backend, run_backend};
+    #[cfg(feature = "metrics")]
+    use super::ComputeTimes;
+    use super::{Backend, ComputeClock, Tensor, detect_backend, run_backend};
     use std::fs;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -675,6 +829,73 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nereid-detect-{prefix}-{nanos}"));
         fs::create_dir_all(&path).expect("create temp dir");
         path
+    }
+
+    #[cfg(feature = "torch")]
+    #[tokio::test]
+    async fn reload_preserves_admitted_entry_and_metrics() {
+        use crate::config::{ModelSettings, load_server_config};
+        let dir = temp_dir("lifecycle");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ml-backends");
+        let path = dir.join("nereid.yaml");
+        let yaml = format!(
+            "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: model3}}]",
+            root.display()
+        );
+        fs::write(&path, &yaml).unwrap();
+        let config = load_server_config(&path).unwrap();
+        let manager = Arc::new(super::ModelManager::from_config(&config, &path).unwrap());
+        let original = manager.lookup("model3").unwrap();
+        let mut timer = original.metrics.begin();
+        manager.unload("model3").await.unwrap();
+        assert!(manager.lookup("model3").is_err());
+        fs::write(&path, "broken").unwrap();
+        assert!(
+            manager
+                .load("model3".into(), Default::default())
+                .await
+                .is_err()
+        );
+        assert!(manager.configured_models().is_empty());
+        fs::write(&path, yaml).unwrap();
+        let settings = ModelSettings {
+            queue_capacity: Some(2),
+            ..Default::default()
+        };
+        manager.load("model3".into(), settings).await.unwrap();
+        let current = manager.lookup("model3").unwrap();
+        assert_eq!(current.permits.available_permits(), 2);
+        assert!(!Arc::ptr_eq(&current, &original));
+        #[cfg(feature = "metrics")]
+        assert!(Arc::ptr_eq(&current.metrics, &original.metrics));
+        let inputs = vec![Tensor {
+            name: "input".into(),
+            dtype: "float32".into(),
+            shape: vec![1, 16],
+            data: vec![0; 64],
+        }];
+        assert!(
+            !original
+                .infer("model3", inputs, &mut timer)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        timer.succeed();
+        manager.load("model3".into(), settings).await.unwrap();
+        let conflict = ModelSettings {
+            queue_capacity: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            manager
+                .load("model3".into(), conflict)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -765,8 +986,10 @@ mod tests {
     }
 
     /// A backend that spends a known time in each compute phase.
+    #[cfg(feature = "metrics")]
     struct Phased;
 
+    #[cfg(feature = "metrics")]
     impl Backend for Phased {
         fn platform(&self) -> &'static str {
             "test"
@@ -787,9 +1010,10 @@ mod tests {
     }
 
     /// The three compute phases are the backend's own marks, as in Triton.
+    #[cfg(feature = "metrics")]
     #[tokio::test]
     async fn run_backend_splits_the_run_at_the_backends_marks() {
-        let execution = run_backend(Arc::new(Phased), Vec::new(), None)
+        let execution = run_backend(Arc::new(Phased), Vec::new(), None, None)
             .await
             .expect("blocking task joins");
         let ComputeTimes {
@@ -819,7 +1043,7 @@ mod tests {
     /// not be charged to the backend.
     #[tokio::test]
     async fn run_backend_times_infer_on_the_worker_not_on_resume() {
-        let execution = tokio::spawn(run_backend(Arc::new(Instant), Vec::new(), None));
+        let execution = tokio::spawn(run_backend(Arc::new(Instant), Vec::new(), None, None));
         // Let the task reach `spawn_blocking`, then hog the (single) runtime
         // thread so its completion cannot be observed for a while.
         tokio::task::yield_now().await;

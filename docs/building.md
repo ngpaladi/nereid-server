@@ -81,6 +81,34 @@ NEREID_BACKENDS="!torch" ./build.sh          # everything discovered except torc
 `*` matches any run of characters and a leading `!` excludes; unset means everything that was
 discovered. [Backends](backends.md#adding-your-own-backend) has the details.
 
+### Compile-time options
+
+Everything that can be compiled in or out is a Cargo feature. The backends are covered above; the
+rest are listed here.
+
+| Feature | Default | `build.sh` | What it controls |
+|---|---|---|---|
+| `metrics` | on | `--no-metrics` turns it off | The [Prometheus metrics](metrics.md): the `nv_inference_*` counters and the `/metrics` route. |
+
+```bash
+./build.sh --no-metrics                                   # default backends, no metrics
+./build.sh --backends onnx --no-metrics                   # ONNX only, no metrics
+cargo build --no-default-features --features torch,python # the first line, via cargo
+```
+
+Without `metrics`, the accounting calls on the inference path compile to nothing and `/metrics`
+answers `404`. The rest of the HTTP surface on `server.http_addr` — the health probes and the
+repository load/unload routes — is still served. This is meant for resource-constrained
+deployments that are never scraped.
+
+`metrics` is one of Cargo's *default* features, like the `torch` and `python` backends, so
+`--no-default-features` turns it off along with them. `build.sh --backends <csv>` adds it back for
+you unless you pass `--no-metrics`; when driving `cargo` directly, name it yourself:
+
+```bash
+cargo build --no-default-features --features onnx,metrics   # ONNX only, with metrics
+```
+
 ### HPC & managed environments
 
 ```bash
