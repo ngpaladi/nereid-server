@@ -14,14 +14,18 @@ fn detect(model_dir: &Path) -> bool {
         && crate::backend::dir_has_ext(model_dir, "onnx")
 }
 
-fn load(model_dir: &Path, model_cfg: &ModelConfig) -> Result<(Box<dyn Backend>, Contract), Status> {
+fn load(
+    model_dir: &Path,
+    model_cfg: &ModelConfig,
+    contract: &Contract,
+) -> Result<Box<dyn Backend>, Status> {
     #[cfg(feature = "onnx")]
     {
-        imp::OnnxBackend::load(model_dir, model_cfg)
+        imp::OnnxBackend::load(model_dir, model_cfg, contract)
     }
     #[cfg(not(feature = "onnx"))]
     {
-        let _ = model_dir;
+        let _ = (model_dir, contract);
         Err(crate::backend::missing_feature(
             &model_cfg.name,
             "ONNX",

@@ -27,9 +27,9 @@ model. For each one it:
 1. Resolves the model folder under `server.ml_backends_path`.
 2. Works out the backend from what's in the folder, or honors an explicit `backend:` in the config
    (see [Backends](backends.md)).
-3. Hands the folder to that backend to load — creating a virtualenv, loading a `.pt` into
-   libtorch, opening an ONNX Runtime session — and reads the model's `model_inference.textproto`
-   contract.
+3. Reads the model's contract, then hands the folder and the parsed contract to that backend to
+   load — creating a virtualenv, loading a `.pt` into libtorch, opening an ONNX Runtime session.
+   Backends only load the model; finding the folder and reading the contract are the core's job.
 4. Stores the loaded backend alongside its contract and a bounded pool of request permits, and
    logs which backend, at which version, is serving the model.
 

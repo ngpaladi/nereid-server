@@ -23,30 +23,21 @@ impl PythonBackend {
     pub fn load(
         model_dir: &Path,
         model_cfg: &ModelConfig,
-    ) -> Result<(Box<dyn Backend>, Contract), Status> {
+        contract: &Contract,
+    ) -> Result<Box<dyn Backend>, Status> {
         prepare_venv(model_dir, &model_cfg.name)?;
 
-        if !model_dir.join("model_inference.textproto").is_file() {
-            return Err(Status::failed_precondition(format!(
-                "Python model '{}' must include a model_inference.textproto declaring output_shape",
-                model_cfg.name
-            )));
-        }
-        let contract = crate::configuration::contract::parse(model_dir)?;
         if contract.outputs.is_empty() {
             return Err(Status::failed_precondition(format!(
-                "Python model '{}' must declare output_shape in model_inference.textproto (every reply is a typed tensor)",
+                "Python model '{}' must declare an output in its contract (every reply is a typed tensor)",
                 model_cfg.name
             )));
         }
 
-        Ok((
-            Box::new(PythonBackend {
-                model_name: model_cfg.name.clone(),
-                model_dir: model_dir.to_path_buf(),
-            }),
-            contract,
-        ))
+        Ok(Box::new(PythonBackend {
+            model_name: model_cfg.name.clone(),
+            model_dir: model_dir.to_path_buf(),
+        }))
     }
 }
 

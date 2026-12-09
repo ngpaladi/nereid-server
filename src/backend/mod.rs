@@ -218,7 +218,8 @@ fn prepare_model(
     }
 
     let registration = detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
-    let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
+    let contract = crate::configuration::contract::parse(&model_dir)?;
+    let backend = (registration.load)(&model_dir, model_cfg, &contract)?;
     model_log(&format!(
         "loaded model={} backend={} version={}",
         model_cfg.name, registration.name, registration.version
@@ -683,9 +684,13 @@ async fn stream_outputs(
         .await;
 }
 
-/// A backend's loader: file path + model config in, a boxed backend plus its
-/// parsed contract out (or a missing-feature error when the engine is off).
-pub type LoadFn = fn(&Path, &ModelConfig) -> Result<(Box<dyn Backend>, Contract), Status>;
+/// A backend's loader: the directory holding the model's files, its config
+/// and its already-parsed contract in; a boxed backend out (or a
+/// missing-feature error when the engine is off). A backend only loads the
+/// model: finding the directory and reading the contract are the core's job
+/// (see [`crate::configuration`]), so the repository layout can change without
+/// touching any backend.
+pub type LoadFn = fn(&Path, &ModelConfig, &Contract) -> Result<Box<dyn Backend>, Status>;
 
 /// A backend's self-registration, collected at link time via [`inventory`]. Each
 /// backend module `submit!`s exactly one of these, so the core never enumerates

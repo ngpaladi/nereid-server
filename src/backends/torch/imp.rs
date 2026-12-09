@@ -23,7 +23,8 @@ impl TorchBackend {
     pub fn load(
         model_dir: &Path,
         model_cfg: &ModelConfig,
-    ) -> Result<(Box<dyn Backend>, Contract), Status> {
+        contract: &Contract,
+    ) -> Result<Box<dyn Backend>, Status> {
         let pt_file = find_exactly_one_pt_model_file(model_dir)?;
         let device = to_tch_device(model_cfg.device)?;
         let module = CModule::load_on_device(&pt_file, device).map_err(|err| {
@@ -33,23 +34,19 @@ impl TorchBackend {
             ))
         })?;
 
-        let contract = crate::configuration::contract::parse(model_dir)?;
         if !contract.has_input() {
             return Err(Status::failed_precondition(format!(
-                "Torch model '{}' must declare input_shape in model_inference.textproto",
+                "Torch model '{}' must declare an input in its contract",
                 model_cfg.name
             )));
         }
         let output_names = contract.outputs.iter().map(|s| s.name.clone()).collect();
 
-        Ok((
-            Box::new(TorchBackend {
-                module: Mutex::new(module),
-                device,
-                output_names,
-            }),
-            contract,
-        ))
+        Ok(Box::new(TorchBackend {
+            module: Mutex::new(module),
+            device,
+            output_names,
+        }))
     }
 }
 

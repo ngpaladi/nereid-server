@@ -25,12 +25,12 @@ impl OnnxBackend {
     pub fn load(
         model_dir: &Path,
         model_cfg: &ModelConfig,
-    ) -> Result<(Box<dyn Backend>, Contract), Status> {
+        contract: &Contract,
+    ) -> Result<Box<dyn Backend>, Status> {
         let onnx_file = find_exactly_one_onnx_file(model_dir)?;
-        let contract = crate::configuration::contract::parse(model_dir)?;
         if !contract.has_input() {
             return Err(Status::failed_precondition(format!(
-                "ONNX model '{}' must declare input_shape in model_inference.textproto",
+                "ONNX model '{}' must declare an input in its contract",
                 model_cfg.name
             )));
         }
@@ -76,14 +76,11 @@ impl OnnxBackend {
             output_names = contract.outputs.iter().map(|s| s.name.clone()).collect();
         }
 
-        Ok((
-            Box::new(OnnxBackend {
-                session: Mutex::new(session),
-                input_names,
-                output_names,
-            }),
-            contract,
-        ))
+        Ok(Box::new(OnnxBackend {
+            session: Mutex::new(session),
+            input_names,
+            output_names,
+        }))
     }
 }
 
