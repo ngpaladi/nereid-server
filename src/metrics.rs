@@ -4,8 +4,9 @@
 //! the `nv_inference_*` counts, cumulative latencies, and the pending-request
 //! gauge — rendered in the text exposition format for the `/metrics` endpoint
 //! (`crate::http`, on `server.http_addr`), so a Prometheus scrape config,
-//! Grafana dashboard, or alert rule written for Triton reads nereid unchanged. Every series carries Triton's `model` and `version`
-//! labels; nereid's single implicit version is `"1"`.
+//! Grafana dashboard, or alert rule written for Triton reads nereid unchanged.
+//! Every series carries Triton's `model` and `version` labels: one set of
+//! series per version of each model.
 //!
 //! Deliberately out of scope: Triton's GPU/CPU/memory utilization metrics, the
 //! response-cache metrics, and the opt-in latency summaries/histograms.
@@ -15,9 +16,9 @@
 //! - A [`RequestTimer`] is opened once a request has named a configured model
 //!   *and an available version* (both the KServe `ModelInfer` and native
 //!   `Checkpoint` surfaces open one), and the model's pending gauge goes up.
-//!   Every series here is labelled `version="1"`, so a request naming a version
-//!   nereid does not serve is attributed nowhere rather than being charged to
-//!   the version that never saw it.
+//!   A request is counted against the version that serves it, so one naming a
+//!   version nereid does not serve is attributed nowhere rather than being
+//!   charged to a version that never saw it.
 //! - The `ModelManager` releases the pending slot
 //!   ([`RequestTimer::take_pending`]) the moment the backend starts running the
 //!   request, and marks the execution once it is done
@@ -45,8 +46,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tonic::{Code, Status};
-
-use crate::triton::MODEL_VERSION;
 
 /// The Prometheus text exposition format's content type, for whoever serves
 /// [`InferenceMetrics::render`] over HTTP.
@@ -116,20 +115,30 @@ pub struct ModelMetrics {
     pending_request_count: AtomicU64,
 }
 
-/// The registry: one [`ModelMetrics`] per configured model, in config order.
+/// One registered series set: a model, one of its versions, and the counters.
+type Registered = (String, u64, Arc<ModelMetrics>);
+
+/// The registry: one [`ModelMetrics`] per version of each configured model, in
+/// load order.
 #[derive(Default)]
 pub struct InferenceMetrics {
-    models: RwLock<Vec<(String, Arc<ModelMetrics>)>>,
+    models: RwLock<Vec<Registered>>,
 }
 
 impl InferenceMetrics {
-    pub fn register(&self, name: &str) -> Arc<ModelMetrics> {
+    /// The counters for `version` of the model `name`, created on first use.
+    /// Registering the same pair again returns the same counters, so a model
+    /// that is unloaded and loaded again keeps counting where it left off.
+    pub fn register(&self, name: &str, version: u64) -> Arc<ModelMetrics> {
         let mut models = self.models.write().unwrap();
-        if let Some((_, metrics)) = models.iter().find(|(key, _)| key == name) {
+        if let Some((_, _, metrics)) = models
+            .iter()
+            .find(|(model, ver, _)| model == name && *ver == version)
+        {
             return metrics.clone();
         }
         let metrics = Arc::new(ModelMetrics::default());
-        models.push((name.to_owned(), metrics.clone()));
+        models.push((name.to_owned(), version, metrics.clone()));
         metrics
     }
 
@@ -137,7 +146,7 @@ impl InferenceMetrics {
     fn new<const N: usize>(names: [&str; N]) -> Self {
         let registry = Self::default();
         for name in names {
-            registry.register(name);
+            registry.register(name, 1);
         }
         registry
     }
@@ -148,8 +157,8 @@ impl InferenceMetrics {
             .read()
             .unwrap()
             .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, metrics)| metrics.begin())
+            .find(|(key, _, _)| key == name)
+            .map(|(_, _, metrics)| metrics.begin())
     }
 }
 
@@ -195,11 +204,11 @@ impl InferenceMetrics {
             "# HELP nv_inference_request_failure Number of failed inference requests, all batch sizes"
         );
         let _ = writeln!(out, "# TYPE nv_inference_request_failure counter");
-        for (model, metrics) in &models {
+        for (model, version, metrics) in &models {
             for (i, reason) in FailureReason::ALL.iter().enumerate() {
                 let _ = writeln!(
                     out,
-                    "nv_inference_request_failure{{model=\"{}\",version=\"{MODEL_VERSION}\",reason=\"{}\"}} {}",
+                    "nv_inference_request_failure{{model=\"{}\",version=\"{version}\",reason=\"{}\"}} {}",
                     escape_label(model),
                     reason.label(),
                     metrics.request_failure[i].load(Ordering::Relaxed)
@@ -277,7 +286,7 @@ impl InferenceMetrics {
     /// Append one metric family — HELP, TYPE, then a `{model, version}` sample
     /// per model — reading each model's value with `value`.
     fn family(
-        models: &[(String, Arc<ModelMetrics>)],
+        models: &[Registered],
         out: &mut String,
         name: &str,
         kind: &str,
@@ -286,10 +295,10 @@ impl InferenceMetrics {
     ) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} {kind}");
-        for (model, metrics) in models {
+        for (model, version, metrics) in models {
             let _ = writeln!(
                 out,
-                "{name}{{model=\"{}\",version=\"{MODEL_VERSION}\"}} {}",
+                "{name}{{model=\"{}\",version=\"{version}\"}} {}",
                 escape_label(model),
                 value(metrics)
             );

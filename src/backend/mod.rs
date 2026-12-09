@@ -241,7 +241,7 @@ fn prepare_model(
 
     Ok(ModelEntry {
         config: model_cfg.clone(),
-        metrics: metrics.register(&model_cfg.name),
+        metrics: metrics.register(&model_cfg.name, 1),
         backend: Arc::from(backend),
         contract,
         permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
