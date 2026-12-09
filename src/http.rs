@@ -92,6 +92,31 @@ fn parameters(body: &[u8]) -> Result<ModelSettings, tonic::Status> {
                             })?,
                     )
                 }
+                "dynamic_batching" => {
+                    settings.dynamic_batching.enabled = Some(value.as_bool().ok_or_else(|| {
+                        Status::invalid_argument("dynamic_batching must be a boolean")
+                    })?)
+                }
+                "max_queue_delay_ms" => {
+                    settings.dynamic_batching.max_queue_delay_ms =
+                        Some(value.as_u64().ok_or_else(|| {
+                            Status::invalid_argument(
+                                "max_queue_delay_ms must be a non-negative integer",
+                            )
+                        })?)
+                }
+                "max_batch_size" => {
+                    settings.dynamic_batching.max_batch_size = Some(
+                        value
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or_else(|| {
+                                Status::invalid_argument(
+                                    "max_batch_size must be a positive integer",
+                                )
+                            })?,
+                    )
+                }
                 _ => {
                     return Err(Status::invalid_argument(format!(
                         "unknown parameter '{key}'"
@@ -270,6 +295,26 @@ mod tests {
             headers.to_ascii_lowercase(),
             body.to_string(),
         )
+    }
+
+    #[test]
+    fn load_parameters_carry_dynamic_batching_settings() {
+        let settings = super::parameters(
+            br#"{"parameters":{"dynamic_batching":true,"max_queue_delay_ms":5,"max_batch_size":8}}"#,
+        )
+        .expect("valid parameters");
+        assert_eq!(settings.dynamic_batching.enabled, Some(true));
+        assert_eq!(settings.dynamic_batching.max_queue_delay_ms, Some(5));
+        assert_eq!(settings.dynamic_batching.max_batch_size, Some(8));
+        assert!(settings.device.is_none() && settings.queue_capacity.is_none());
+
+        for body in [
+            &br#"{"parameters":{"dynamic_batching":"yes"}}"#[..],
+            br#"{"parameters":{"max_queue_delay_ms":-1}}"#,
+            br#"{"parameters":{"max_batch_size":1.5}}"#,
+        ] {
+            assert!(super::parameters(body).is_err());
+        }
     }
 
     #[tokio::test]

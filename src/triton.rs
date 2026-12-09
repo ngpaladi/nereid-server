@@ -383,6 +383,21 @@ impl GrpcInferenceService for TritonService {
                             .map_err(|_| Status::invalid_argument("invalid queue_capacity"))?,
                     )
                 }
+                ("dynamic_batching", Some(ParameterChoice::BoolParam(value))) => {
+                    settings.dynamic_batching.enabled = Some(value)
+                }
+                ("max_queue_delay_ms", Some(ParameterChoice::Int64Param(value))) => {
+                    settings.dynamic_batching.max_queue_delay_ms = Some(
+                        u64::try_from(value)
+                            .map_err(|_| Status::invalid_argument("invalid max_queue_delay_ms"))?,
+                    )
+                }
+                ("max_batch_size", Some(ParameterChoice::Int64Param(value))) => {
+                    settings.dynamic_batching.max_batch_size = Some(
+                        usize::try_from(value)
+                            .map_err(|_| Status::invalid_argument("invalid max_batch_size"))?,
+                    )
+                }
                 _ => {
                     return Err(Status::invalid_argument(format!(
                         "invalid load parameter '{key}'"
@@ -1535,6 +1550,111 @@ mod triton_e2e_tests {
             outputs: Vec::new(),
             raw_input_contents: vec![bytes],
         }
+    }
+
+    /// Dynamic batching end to end: a model loaded with batching turned on
+    /// through the control interface serves concurrent `ModelInfer` requests
+    /// from a single execution, and each client gets exactly the rows a
+    /// direct forward pass of its own input produces.
+    #[cfg(feature = "dynamic-batching")]
+    #[tokio::test]
+    async fn concurrent_requests_are_served_by_one_batched_execution() {
+        use crate::proto::{ModelRepositoryParameter, model_repository_parameter::ParameterChoice};
+
+        let root = fixtures_dir();
+        let path =
+            std::env::temp_dir().join(format!("nereid-batching-{}.yaml", std::process::id()));
+        std::fs::write(
+            &path,
+            format!(
+                "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: multi}}]",
+                root.display()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load_server_config(&path).unwrap();
+        let manager = Arc::new(ModelManager::from_config(&config, &path).unwrap());
+        let addr = serve_triton(manager.clone()).await;
+        let mut grpc = connect(addr).await;
+
+        let int = |value| ModelRepositoryParameter {
+            parameter_choice: Some(ParameterChoice::Int64Param(value)),
+        };
+        let mut load = RepositoryModelLoadRequest {
+            model_name: "model3".into(),
+            ..Default::default()
+        };
+        load.parameters.insert(
+            "dynamic_batching".into(),
+            ModelRepositoryParameter {
+                parameter_choice: Some(ParameterChoice::BoolParam(true)),
+            },
+        );
+        // Long enough that the four requests below certainly share a batch.
+        load.parameters
+            .insert("max_queue_delay_ms".into(), int(500));
+        load.parameters.insert("queue_capacity".into(), int(8));
+        grpc.repository_model_load(load.clone()).await.unwrap();
+
+        // Asking a loaded model for different batching settings is a conflict.
+        load.parameters.insert("max_queue_delay_ms".into(), int(1));
+        assert_eq!(
+            grpc.repository_model_load(load).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let model_path = root.join("model3").join("mlp.pt");
+        let mut calls = Vec::new();
+        for (index, rows) in [1i64, 2, 1, 1].into_iter().enumerate() {
+            let input: Vec<f32> = (0..rows * 16)
+                .map(|i| index as f32 + i as f32 * 0.01)
+                .collect();
+            let shape = vec![rows, 16];
+            let (expected_shape, expected) = direct_forward_f32(&model_path, &input, &shape);
+            let request = infer_request("model3", shape, f32_le_bytes(&input));
+            calls.push(tokio::spawn(async move {
+                let response = connect(addr)
+                    .await
+                    .model_infer(request)
+                    .await
+                    .expect("batched inference succeeds")
+                    .into_inner();
+                assert_eq!(response.outputs[0].shape, expected_shape);
+                // Not bit-for-bit: libtorch may vectorize a batch of 5 rows
+                // differently from a batch of 1, which moves the last bit.
+                let floats = |bytes: &[u8]| -> Vec<f32> {
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|v| f32::from_le_bytes(*v))
+                        .collect()
+                };
+                let (got, want) = (floats(&response.raw_output_contents[0]), floats(&expected));
+                assert_eq!(got.len(), want.len());
+                for (got, want) in got.iter().zip(&want) {
+                    assert!((got - want).abs() <= 1e-5, "{got} vs {want}");
+                }
+            }));
+        }
+        for call in calls {
+            call.await.unwrap();
+        }
+
+        let text = manager.metrics().render();
+        let labels = "model=\"model3\",version=\"1\"";
+        assert_eq!(metric(&text, "nv_inference_request_success", labels), 4);
+        assert_eq!(metric(&text, "nv_inference_count", labels), 5);
+        assert_eq!(
+            metric(&text, "nv_inference_exec_count", labels),
+            1,
+            "four requests, one model execution"
+        );
+        assert_eq!(
+            metric(&text, "nv_inference_pending_request_count", labels),
+            0
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
