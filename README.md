@@ -308,6 +308,7 @@ It is required because the server uses it to:
 - choose the server bind address (`server.bind_addr`)
 - optionally serve HTTP — Prometheus `/metrics` and `/v2/health/*` probes (`server.http_addr`; omitted = off)
 - find model folders (`server.ml_backends_path`)
+- optionally set the log level and where logs go (`server.logging`; omitted = `info`, as text, on stdout — see [Logging](docs/logging.md))
 
 Listener addresses and the repository root are fixed at startup. Loading an inactive name rereads the YAML defaults and matching model entry, even when the model was staged after startup. For each of `device` and `queue_capacity`, an explicit load parameter takes precedence over the model entry, then `server.model_defaults`, then the built-in values of `cpu` and `1`. Either field may be omitted. Capacity must be a positive integer. Request overrides last until unload. Restart loads only the YAML list. See [Runtime model loading](docs/runtime-model-loading.md).
 

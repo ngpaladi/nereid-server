@@ -29,6 +29,8 @@ ones you want.
   are implemented, and how to check that for yourself.
 - **[Prometheus metrics](metrics.md)** — Triton's inference request metrics, served on `/metrics`,
   and what each one measures in nereid.
+- **[Logging](logging.md)** — log levels, text and JSON formats, and sending logs to stdout,
+  stderr, or files.
 - **[Building & running](building.md)** — `build.sh`, the libtorch dependency, linking modes, HPC
   builds, and choosing your backends.
 - **[AI-generated code](ai-code-policy.md)** — how AI tools are used in developing nereid, and the

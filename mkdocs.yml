@@ -45,5 +45,6 @@ nav:
   - KServe v2: triton.md
   - Runtime model loading: runtime-model-loading.md
   - Metrics: metrics.md
+  - Logging: logging.md
   - Building: building.md
   - AI Code: ai-code-policy.md

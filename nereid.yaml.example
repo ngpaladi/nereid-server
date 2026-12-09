@@ -11,6 +11,19 @@ server:
   # This folder must exist in the project root and contain all ML model folders.
   ml_backends_path: "ml-backends"
 
+  # Optional logging setup. Omitted, the server logs at "info" as text on
+  # stdout. level: off | error | warn | info | debug | trace. Each output is
+  # stdout, stderr or a file (with a path), as "text" or "json", and may set its
+  # own level. See docs/logging.md.
+  # logging:
+  #   level: "info"
+  #   outputs:
+  #     - target: "stdout"
+  #     - target: "file"
+  #       path: "nereid.jsonl"
+  #       format: "json"
+  #       level: "debug"
+
 models:
   - name: "model3"
     device: "cpu"
