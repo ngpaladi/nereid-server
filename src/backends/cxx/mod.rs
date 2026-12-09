@@ -17,7 +17,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// All a `cxx` model's folder carries is the tensor contract; the code itself is
 /// linked into the server. Registered with `auto_detect: false`, so this is
@@ -27,14 +27,18 @@ fn detect(model_dir: &Path) -> bool {
     model_dir.join("model_inference.textproto").is_file()
 }
 
-fn load(model_dir: &Path, model_cfg: &ModelConfig) -> Result<(Box<dyn Backend>, Contract), Status> {
+fn load(
+    model_dir: &Path,
+    model_cfg: &ModelConfig,
+    contract: &Contract,
+) -> Result<Box<dyn Backend>, Status> {
     #[cfg(feature = "cxx")]
     {
-        imp::CxxBackend::load(model_dir, model_cfg)
+        imp::CxxBackend::load(model_dir, model_cfg, contract)
     }
     #[cfg(not(feature = "cxx"))]
     {
-        let _ = model_dir;
+        let _ = (model_dir, contract);
         Err(crate::backend::missing_feature(
             &model_cfg.name,
             "compile-time C++ (cxx)",

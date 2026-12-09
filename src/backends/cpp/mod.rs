@@ -16,7 +16,7 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A C++ model folder: the tensor contract plus something to run — `main.cpp`
 /// (compiled at startup), a `build.sh` that produces the executable, or a
@@ -28,14 +28,18 @@ fn detect(model_dir: &Path) -> bool {
             || model_dir.join("model").is_file())
 }
 
-fn load(model_dir: &Path, model_cfg: &ModelConfig) -> Result<(Box<dyn Backend>, Contract), Status> {
+fn load(
+    model_dir: &Path,
+    model_cfg: &ModelConfig,
+    contract: &Contract,
+) -> Result<Box<dyn Backend>, Status> {
     #[cfg(feature = "cpp")]
     {
-        imp::CppBackend::load(model_dir, model_cfg)
+        imp::CppBackend::load(model_dir, model_cfg, contract)
     }
     #[cfg(not(feature = "cpp"))]
     {
-        let _ = model_dir;
+        let _ = (model_dir, contract);
         Err(crate::backend::missing_feature(
             &model_cfg.name,
             "C++ (main.cpp)",

@@ -8,21 +8,25 @@ use std::path::Path;
 use tonic::Status;
 
 use crate::backend::{Backend, BackendRegistration, Contract};
-use crate::config::ModelConfig;
+use crate::configuration::ModelConfig;
 
 /// A `main.py` + `requirements.txt` folder.
 fn detect(model_dir: &Path) -> bool {
     model_dir.join("main.py").is_file() && model_dir.join("requirements.txt").is_file()
 }
 
-fn load(model_dir: &Path, model_cfg: &ModelConfig) -> Result<(Box<dyn Backend>, Contract), Status> {
+fn load(
+    model_dir: &Path,
+    model_cfg: &ModelConfig,
+    contract: &Contract,
+) -> Result<Box<dyn Backend>, Status> {
     #[cfg(feature = "python")]
     {
-        imp::PythonBackend::load(model_dir, model_cfg)
+        imp::PythonBackend::load(model_dir, model_cfg, contract)
     }
     #[cfg(not(feature = "python"))]
     {
-        let _ = model_dir;
+        let _ = (model_dir, contract);
         Err(crate::backend::missing_feature(
             &model_cfg.name,
             "Python (main.py)",
