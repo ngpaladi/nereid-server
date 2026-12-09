@@ -229,19 +229,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         let listener = tokio::net::TcpListener::bind(http_addr).await?;
         let http_root = format!("http://{}", listener.local_addr()?);
-        println!("Prometheus metrics at {http_root}/metrics");
-        println!("HTTP health at {http_root}/v2/health/live and /v2/health/ready");
+        tracing::info!("Prometheus metrics at {http_root}/metrics");
+        tracing::info!("HTTP health at {http_root}/v2/health/live and /v2/health/ready");
         let manager = model_manager.clone();
         tokio::spawn(async move {
             if let Err(err) = http::serve_on(listener, manager).await {
-                eprintln!("[nereid-server] HTTP endpoint stopped: {err}");
+                tracing::error!(error = %err, "HTTP endpoint stopped");
             }
         });
     }
 
     let nereid = NereidService::new(model_manager.clone());
     let triton = TritonService::new(model_manager);
-    println!("gRPC server listening on {}", addr);
+    tracing::info!("gRPC server listening on {addr}");
 
     // allow messages up to 128MB in TritonServer
     let max_msg_size = 128 * 1024 * 1024;

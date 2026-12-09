@@ -155,10 +155,6 @@ struct ActiveModels {
     entries: HashMap<String, Arc<ModelEntry>>,
 }
 
-fn model_log(msg: &str) {
-    println!("[nereid-server] {msg}");
-}
-
 fn validate_name(name: &str) -> Result<(), Status> {
     if name.trim().is_empty()
         || name.contains(['/', '\\'])
@@ -219,10 +215,12 @@ fn prepare_model(
 
     let registration = detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
     let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
-    model_log(&format!(
-        "loaded model={} backend={} version={}",
-        model_cfg.name, registration.name, registration.version
-    ));
+    tracing::info!(
+        model = %model_cfg.name,
+        backend = registration.name,
+        backend_version = registration.version,
+        "loaded model"
+    );
 
     Ok(ModelEntry {
         config: model_cfg.clone(),
@@ -437,13 +435,12 @@ impl ModelEntry {
             Err(status) => Err(status),
         };
         match &result {
-            Ok(_) => model_log(&format!("job completed model={name}")),
+            // One event per request: `debug`, so the default level stays
+            // quiet under load.
+            Ok(_) => tracing::debug!(model = %name, "job completed"),
             Err(status) => {
                 timer.backend_failed();
-                model_log(&format!(
-                    "job failed model={name} error={}",
-                    status.message()
-                ))
+                tracing::warn!(model = %name, error = status.message(), "job failed")
             }
         }
         result
