@@ -57,6 +57,7 @@ struct RawModel {
     queue_capacity: Option<usize>,
     backend: Option<String>,
     signature: Option<String>,
+    versions: Option<Vec<u64>>,
 }
 
 impl ServerSection {
@@ -67,6 +68,7 @@ impl ServerSection {
             queue_capacity: self.model_defaults.queue_capacity.unwrap_or(1),
             backend: None,
             signature: None,
+            versions: None,
         }
     }
 }
@@ -85,6 +87,7 @@ impl From<RawServerConfig> for ServerConfig {
                 .apply(&mut model);
                 model.backend = m.backend;
                 model.signature = m.signature;
+                model.versions = m.versions;
                 model
             })
             .collect();
@@ -141,6 +144,11 @@ pub struct ModelConfig {
     #[serde(default)]
     #[cfg_attr(not(feature = "tensorflow"), allow(dead_code))]
     pub signature: Option<String>,
+    /// The versions of the model to serve. Absent: the repository decides (the
+    /// highest-numbered version, or a Triton model's `version_policy`).
+    /// Present: exactly these, each of which must exist in the repository.
+    #[serde(default)]
+    pub versions: Option<Vec<u64>>,
 }
 
 impl ModelConfig {
@@ -274,6 +282,9 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), Box<dyn std::
         }
 
         validate_capacity(model.queue_capacity)?;
+        if let Some(versions) = &model.versions {
+            validate_versions(versions).map_err(|msg| format!("model '{}': {msg}", model.name))?;
+        }
 
         if !seen.insert(model.name.clone()) {
             return Err(std::io::Error::new(
@@ -293,6 +304,24 @@ pub fn validate_capacity(capacity: usize) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// A model's `versions` list must name at least one version, each a positive
+/// integer, none of them twice.
+pub fn validate_versions(versions: &[u64]) -> Result<(), String> {
+    if versions.is_empty() {
+        return Err("versions must list at least one version (omit it to serve the latest)".into());
+    }
+    let mut seen = HashSet::with_capacity(versions.len());
+    for version in versions {
+        if *version == 0 {
+            return Err("versions must be positive integers".into());
+        }
+        if !seen.insert(version) {
+            return Err(format!("version {version} is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether two address strings name the same socket: compared as parsed
@@ -364,6 +393,43 @@ models:
         for bad in ["", " ", "../x", "a/b", ".hidden"] {
             assert!(validate_server_config(&with(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn versions_list_is_validated() {
+        let with = |versions: &str| {
+            parse_config(&format!(
+                "server: {{bind_addr: 'localhost:1', ml_backends_path: .}}\nmodels: [{{name: a, versions: {versions}}}]"
+            ))
+        };
+        let config = with("[3, 1]").expect("config should parse");
+        validate_server_config(&config).expect("distinct versions validate");
+        assert_eq!(config.models[0].versions, Some(vec![3, 1]));
+
+        let omitted = parse_config(
+            "server: {bind_addr: 'localhost:1', ml_backends_path: .}\nmodels: [{name: a}]",
+        )
+        .expect("config should parse");
+        assert_eq!(omitted.models[0].versions, None);
+
+        for (bad, expected) in [
+            ("[]", "at least one"),
+            ("[1, 2, 1]", "twice"),
+            ("[0]", "positive"),
+        ] {
+            let err = validate_server_config(&with(bad).expect("config should parse"))
+                .expect_err(bad)
+                .to_string();
+            assert!(
+                err.contains(expected) && err.contains("'a'"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(with("[-1]").is_err(), "a negative version does not parse");
+        assert!(
+            with("['one']").is_err(),
+            "a non-numeric version does not parse"
+        );
     }
 
     #[test]

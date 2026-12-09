@@ -231,6 +231,7 @@ mod tests {
                 queue_capacity: 4,
                 backend: None,
                 signature: None,
+                versions: None,
             }],
         };
         let manager = Arc::new(

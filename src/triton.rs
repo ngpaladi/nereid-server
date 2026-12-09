@@ -751,6 +751,7 @@ mod triton_e2e_tests {
                 queue_capacity,
                 backend: None,
                 signature: None,
+                versions: None,
             }],
         };
         let model_manager = Arc::new(
@@ -1045,6 +1046,7 @@ instance_group [ { count: 1 kind: KIND_CPU } ]
                     queue_capacity: 4,
                     backend: None,
                     signature: None,
+                    versions: None,
                 })
                 .to_vec(),
         };
@@ -1328,6 +1330,7 @@ instance_group [ { count: 1 kind: KIND_CPU } ]
                 // nothing in the folder to detect it from.
                 backend: Some("cxx".to_string()),
                 signature: None,
+                versions: None,
             }],
         };
         let model_manager = Arc::new(
@@ -1476,6 +1479,7 @@ instance_group [ { count: 1 kind: KIND_CPU } ]
                 queue_capacity: 4,
                 backend: None,
                 signature: None,
+                versions: None,
             }],
         };
         let model_manager = Arc::new(

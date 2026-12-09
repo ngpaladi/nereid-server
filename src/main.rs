@@ -386,6 +386,7 @@ mod checkpoint_e2e_tests {
             queue_capacity: 4,
             backend: None,
             signature: None,
+            versions: None,
         }
     }
 
