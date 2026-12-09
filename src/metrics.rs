@@ -36,12 +36,11 @@
 //!   timer dropped before either — the handler's future was cancelled because
 //!   the client went away — counts as `CANCELED`.
 //!
-//! The counters are plain atomics and the model set is fixed at startup, so
-//! recording is lock-free and the registry never grows.
+//! Requests update atomic counters. Each loaded name retains one series across reloads.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -103,7 +102,7 @@ impl FailureReason {
 /// One model's counters. Field names track the metric names minus the
 /// `nv_inference_` prefix.
 #[derive(Default)]
-struct ModelMetrics {
+pub struct ModelMetrics {
     request_success: AtomicU64,
     /// Indexed by `FailureReason::ALL` position.
     request_failure: [AtomicU64; 4],
@@ -118,39 +117,48 @@ struct ModelMetrics {
 }
 
 /// The registry: one [`ModelMetrics`] per configured model, in config order.
+#[derive(Default)]
 pub struct InferenceMetrics {
-    models: Vec<(String, Arc<ModelMetrics>)>,
-    by_name: HashMap<String, Arc<ModelMetrics>>,
+    models: RwLock<Vec<(String, Arc<ModelMetrics>)>>,
 }
 
 impl InferenceMetrics {
-    /// Build the registry for a fixed set of models. Every series is emitted
-    /// from the start (at zero), as Triton does, so `rate()` queries have a
-    /// baseline before the first request.
-    pub fn new<I, S>(model_names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut models = Vec::new();
-        let mut by_name = HashMap::new();
-        for name in model_names {
-            let name: String = name.into();
-            let metrics = Arc::new(ModelMetrics::default());
-            by_name.insert(name.clone(), metrics.clone());
-            models.push((name, metrics));
+    pub fn register(&self, name: &str) -> Arc<ModelMetrics> {
+        let mut models = self.models.write().unwrap();
+        if let Some((_, metrics)) = models.iter().find(|(key, _)| key == name) {
+            return metrics.clone();
         }
-        Self { models, by_name }
+        let metrics = Arc::new(ModelMetrics::default());
+        models.push((name.to_owned(), metrics.clone()));
+        metrics
     }
 
-    /// Open the accounting for one request to `model_name`, or `None` when the
-    /// model is not registered. The model's pending gauge goes up until the
-    /// request starts executing (or ends before it does).
-    pub fn begin(&self, model_name: &str) -> Option<RequestTimer> {
-        let model = self.by_name.get(model_name)?.clone();
+    #[cfg(test)]
+    fn new<const N: usize>(names: [&str; N]) -> Self {
+        let registry = Self::default();
+        for name in names {
+            registry.register(name);
+        }
+        registry
+    }
+
+    #[cfg(test)]
+    fn begin(&self, name: &str) -> Option<RequestTimer> {
+        self.models
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, metrics)| metrics.begin())
+    }
+}
+
+impl ModelMetrics {
+    pub fn begin(self: &Arc<Self>) -> RequestTimer {
+        let model = self.clone();
         model.pending_request_count.fetch_add(1, Ordering::Relaxed);
         let slot = model.clone();
-        Some(RequestTimer {
+        RequestTimer {
             model,
             started: Instant::now(),
             queue_us: 0,
@@ -162,13 +170,17 @@ impl InferenceMetrics {
             pending: Some(PendingSlot { model: slot }),
             reason: None,
             finished: false,
-        })
+        }
     }
+}
 
+impl InferenceMetrics {
     /// Render every series in the Prometheus text exposition format.
     pub fn render(&self) -> String {
+        let models = self.models.read().unwrap().clone();
         let mut out = String::new();
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_request_success",
             "counter",
@@ -183,7 +195,7 @@ impl InferenceMetrics {
             "# HELP nv_inference_request_failure Number of failed inference requests, all batch sizes"
         );
         let _ = writeln!(out, "# TYPE nv_inference_request_failure counter");
-        for (model, metrics) in &self.models {
+        for (model, metrics) in &models {
             for (i, reason) in FailureReason::ALL.iter().enumerate() {
                 let _ = writeln!(
                     out,
@@ -195,56 +207,64 @@ impl InferenceMetrics {
             }
         }
 
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_count",
             "counter",
             "Number of inferences performed (does not include cached requests)",
             |m| m.count.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_exec_count",
             "counter",
             "Number of model executions performed (does not include cached requests)",
             |m| m.exec_count.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_request_duration_us",
             "counter",
             "Cumulative inference request duration in microseconds (includes cached requests)",
             |m| m.request_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_queue_duration_us",
             "counter",
             "Cumulative inference queuing duration in microseconds (includes cached requests)",
             |m| m.queue_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_compute_input_duration_us",
             "counter",
             "Cumulative compute input duration in microseconds (does not include cached requests)",
             |m| m.compute_input_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_compute_infer_duration_us",
             "counter",
             "Cumulative compute inference duration in microseconds (does not include cached requests)",
             |m| m.compute_infer_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_compute_output_duration_us",
             "counter",
             "Cumulative inference compute output duration in microseconds (does not include cached requests)",
             |m| m.compute_output_duration_us.load(Ordering::Relaxed),
         );
-        self.family(
+        Self::family(
+            &models,
             &mut out,
             "nv_inference_pending_request_count",
             "gauge",
@@ -257,7 +277,7 @@ impl InferenceMetrics {
     /// Append one metric family — HELP, TYPE, then a `{model, version}` sample
     /// per model — reading each model's value with `value`.
     fn family(
-        &self,
+        models: &[(String, Arc<ModelMetrics>)],
         out: &mut String,
         name: &str,
         kind: &str,
@@ -266,7 +286,7 @@ impl InferenceMetrics {
     ) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} {kind}");
-        for (model, metrics) in &self.models {
+        for (model, metrics) in models {
             let _ = writeln!(
                 out,
                 "{name}{{model=\"{}\",version=\"{MODEL_VERSION}\"}} {}",
@@ -338,11 +358,37 @@ impl RequestTimer {
     /// ([`Self::take_pending`]); releasing it here too only backstops a caller
     /// that never took it.
     pub fn executed(&mut self, queue: Duration, compute: ComputeTimes, batch: u64) {
+        self.record_execution(queue, compute, batch, 1);
+    }
+
+    /// The backend ran this request together with others, as one dynamically
+    /// formed batch. Like [`Self::executed`] — `compute` is the whole batch's,
+    /// `batch` this request's own size — except that only the request for
+    /// which `counts_execution` is set counts the model execution, so
+    /// `nv_inference_exec_count` rises by one per batch, not per request.
+    #[cfg(feature = "dynamic-batching")]
+    pub fn executed_in_batch(
+        &mut self,
+        queue: Duration,
+        compute: ComputeTimes,
+        batch: u64,
+        counts_execution: bool,
+    ) {
+        self.record_execution(queue, compute, batch, u64::from(counts_execution));
+    }
+
+    fn record_execution(
+        &mut self,
+        queue: Duration,
+        compute: ComputeTimes,
+        batch: u64,
+        executions: u64,
+    ) {
         self.queue_us += micros(queue);
         self.input_us += micros(compute.input);
         self.infer_us += micros(compute.infer);
         self.output_us += micros(compute.output);
-        self.executions += 1;
+        self.executions += executions;
         self.inferences += batch.max(1);
         self.clear_pending();
     }
@@ -619,6 +665,36 @@ mod tests {
                 Some(0)
             );
         }
+    }
+
+    /// Three requests served by one dynamically formed batch: three successes
+    /// and their inferences, but a single model execution.
+    #[cfg(feature = "dynamic-batching")]
+    #[test]
+    fn a_shared_batch_counts_one_execution() {
+        let metrics = InferenceMetrics::new(["model3"]);
+        for (index, size) in [2u64, 1, 3].into_iter().enumerate() {
+            let mut timer = metrics.begin("model3").expect("registered model");
+            let compute = ComputeTimes {
+                infer: Duration::from_micros(100),
+                ..ComputeTimes::default()
+            };
+            timer.executed_in_batch(Duration::ZERO, compute, size, index == 0);
+            timer.succeed();
+        }
+        let text = metrics.render();
+        assert_eq!(series(&text, "nv_inference_request_success", M3), Some(3));
+        assert_eq!(series(&text, "nv_inference_count", M3), Some(6));
+        assert_eq!(series(&text, "nv_inference_exec_count", M3), Some(1));
+        assert_eq!(
+            series(&text, "nv_inference_compute_infer_duration_us", M3),
+            Some(300),
+            "each request carries the batch's compute time"
+        );
+        assert_eq!(
+            series(&text, "nv_inference_pending_request_count", M3),
+            Some(0)
+        );
     }
 
     #[test]

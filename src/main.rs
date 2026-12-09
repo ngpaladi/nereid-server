@@ -174,25 +174,16 @@ impl Nereid for NereidService {
             return Err(Status::invalid_argument("model_name is required"));
         }
 
-        let contract = self
-            .model_manager
-            .contract(&model_name)
-            .cloned()
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ))
-            })?;
-
+        let entry = self.model_manager.lookup(&model_name)?;
         // From here the request is attributed to the model in the metrics.
-        let timer = self.model_manager.begin_request(&model_name)?;
+        let timer = entry.metrics.begin();
 
         // When the model declares an input tensor, validate and reassemble it
         // from the request stream; otherwise drain the (input-less) stream. The
         // backend then streams its `Checkpoint` response (Python backends also
         // interleave stdout/stderr log chunks).
-        let input = if contract.has_input() {
-            match collect_input_tensor(&mut stream, &contract, &model_name).await {
+        let input = if entry.contract.has_input() {
+            match collect_input_tensor(&mut stream, &entry.contract, &model_name).await {
                 Ok(tensor) => Some(tensor),
                 Err(status) => {
                     timer.fail(&status);
@@ -205,7 +196,7 @@ impl Nereid for NereidService {
         };
 
         // The stream owns the timer from here and ends it when it completes.
-        Ok(Response::new(self.model_manager.checkpoint(
+        Ok(Response::new(entry.checkpoint(
             &model_name,
             input,
             timer,
@@ -220,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr = config.server.bind_addr.parse()?;
     let model_manager = Arc::new(
-        ModelManager::from_config(&config)
+        ModelManager::from_config(&config, config_path)
             .map_err(|status| std::io::Error::other(status.to_string()))?,
     );
 
@@ -344,12 +335,15 @@ mod checkpoint_e2e_tests {
             server: ServerSection {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends_path.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
             },
             models,
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let nereid = NereidService::new(model_manager.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -389,6 +383,7 @@ mod checkpoint_e2e_tests {
             name: name.to_string(),
             device: ModelDevice::Cpu,
             queue_capacity: 4,
+            dynamic_batching: Default::default(),
             backend: None,
             signature: None,
         }
