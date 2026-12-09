@@ -748,6 +748,7 @@ mod triton_e2e_tests {
                 name: model_name.to_string(),
                 device: ModelDevice::Cpu,
                 queue_capacity,
+                dynamic_batching: Default::default(),
                 backend: None,
                 signature: None,
             }],
@@ -964,6 +965,7 @@ mod triton_e2e_tests {
                     name: name.to_string(),
                     device: ModelDevice::Cpu,
                     queue_capacity: 4,
+                    dynamic_batching: Default::default(),
                     backend: None,
                     signature: None,
                 })
@@ -1246,6 +1248,7 @@ mod triton_e2e_tests {
                 queue_capacity: 4,
                 // Declared, not detected: the C++ is compiled in, so there is
                 // nothing in the folder to detect it from.
+                dynamic_batching: Default::default(),
                 backend: Some("cxx".to_string()),
                 signature: None,
             }],
@@ -1393,6 +1396,7 @@ mod triton_e2e_tests {
                 name: "onnxadd".to_string(),
                 device: ModelDevice::Cuda(0),
                 queue_capacity: 4,
+                dynamic_batching: Default::default(),
                 backend: None,
                 signature: None,
             }],

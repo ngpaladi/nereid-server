@@ -144,7 +144,10 @@ async fn unload(
     lifecycle_response(
         async {
             let settings = parameters(&body)?;
-            if settings.device.is_some() || settings.queue_capacity.is_some() {
+            if settings.device.is_some()
+                || settings.queue_capacity.is_some()
+                || settings.dynamic_batching != Default::default()
+            {
                 return Err(tonic::Status::invalid_argument(
                     "unload takes no parameters",
                 ));
@@ -228,6 +231,7 @@ mod tests {
                 name: "model3".to_string(),
                 device: ModelDevice::Cpu,
                 queue_capacity: 4,
+                dynamic_batching: Default::default(),
                 backend: None,
                 signature: None,
             }],

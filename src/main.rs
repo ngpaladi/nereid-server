@@ -383,6 +383,7 @@ mod checkpoint_e2e_tests {
             name: name.to_string(),
             device: ModelDevice::Cpu,
             queue_capacity: 4,
+            dynamic_batching: Default::default(),
             backend: None,
             signature: None,
         }

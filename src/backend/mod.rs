@@ -281,6 +281,10 @@ impl ModelManager {
         if let Some(capacity) = settings.queue_capacity {
             validate_capacity(capacity).map_err(Status::invalid_argument)?;
         }
+        settings
+            .dynamic_batching
+            .validate()
+            .map_err(Status::invalid_argument)?;
         let guard = self.lifecycle.clone().lock_owned().await;
         if let Ok(entry) = self.lookup(&name) {
             let conflict = if settings.device.is_some_and(|v| v != entry.config.device) {
@@ -291,7 +295,9 @@ impl ModelManager {
             {
                 Some("queue_capacity")
             } else {
-                None
+                settings
+                    .dynamic_batching
+                    .conflict(&entry.config.dynamic_batching)
             };
             return match conflict {
                 Some(field) => Err(Status::failed_precondition(format!(
