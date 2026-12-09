@@ -129,12 +129,52 @@ pub trait Backend: Send + Sync {
     }
 }
 
+/// One loaded version of a model: its backend, its contract and its metrics.
 pub struct ModelEntry {
     config: ModelConfig,
+    /// Which version of the model this is. A model with no versions in its
+    /// folder is version 1.
+    pub version: u64,
     pub metrics: Arc<crate::metrics::ModelMetrics>,
     backend: Arc<dyn Backend>,
     pub contract: Contract,
+    /// Shared by every loaded version of the model, so `queue_capacity` bounds
+    /// the model as a whole however its requests are spread over versions.
     permits: Arc<Semaphore>,
+}
+
+/// Every loaded version of one model. Never empty.
+pub struct LoadedModel {
+    versions: std::collections::BTreeMap<u64, Arc<ModelEntry>>,
+}
+
+impl LoadedModel {
+    /// The highest-numbered loaded version: what a request that names no
+    /// version gets.
+    pub fn latest(&self) -> &Arc<ModelEntry> {
+        self.versions
+            .values()
+            .next_back()
+            .expect("a loaded model has at least one version")
+    }
+
+    /// The loaded version numbers, ascending.
+    pub fn versions(&self) -> Vec<u64> {
+        self.versions.keys().copied().collect()
+    }
+
+    /// The entry a request's version selector names: the latest for an empty
+    /// selector, otherwise exactly the version asked for.
+    fn select(&self, selector: &str) -> Option<&Arc<ModelEntry>> {
+        if selector.is_empty() {
+            return Some(self.latest());
+        }
+        // Only the canonical spelling names a version: "01" and "+1" do not.
+        let version = selector.parse::<u64>().ok()?;
+        (version.to_string() == selector)
+            .then(|| self.versions.get(&version))
+            .flatten()
+    }
 }
 
 pub struct ModelManager {
@@ -152,7 +192,7 @@ pub struct ModelManager {
 
 struct ActiveModels {
     model_names: Vec<String>,
-    entries: HashMap<String, Arc<ModelEntry>>,
+    entries: HashMap<String, Arc<LoadedModel>>,
 }
 
 fn model_log(msg: &str) {
@@ -188,7 +228,7 @@ fn prepare_model(
     model_cfg: &ModelConfig,
     config_name: Option<&str>,
     metrics: &InferenceMetrics,
-) -> Result<ModelEntry, Status> {
+) -> Result<LoadedModel, Status> {
     validate_name(&model_cfg.name)?;
     let model_dir =
         std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
@@ -218,34 +258,69 @@ fn prepare_model(
         )));
     }
 
-    let resolved = repository::resolve(&model_dir, &model_cfg.name, config_name)?;
-    let registration = match (model_cfg.backend.as_deref(), resolved.backend) {
-        // A Triton-layout model names its backend in config.pbtxt, and its
-        // files are not where the folder signatures look, so the backend is
-        // taken by name (an explicit `backend:` in nereid.yaml still wins).
-        (declared, Some(named)) => registration_named(declared.unwrap_or(named), &model_cfg.name)?,
-        (declared, None) => detect_backend(&model_dir, &model_cfg.name, declared)?,
+    // What counts as a nereid model folder, for telling version directories
+    // from other numbered directories: the declared backend's folder shape,
+    // else any auto-detectable one.
+    let is_model_folder = |dir: &Path| match model_cfg.backend.as_deref() {
+        Some(declared) => registrations()
+            .find(|r| r.name == declared || r.aliases.contains(&declared))
+            .is_some_and(|r| (r.detect)(dir)),
+        None => registrations().any(|r| r.auto_detect && (r.detect)(dir)),
     };
-    let contract = resolved.contract;
-    let backend = (registration.load)(&resolved.load_dir, model_cfg, &contract)?;
-    model_log(&match resolved.version {
-        Some(version) => format!(
-            "loaded model={} backend={} version={} model_version={version}",
-            model_cfg.name, registration.name, registration.version
-        ),
-        None => format!(
-            "loaded model={} backend={} version={}",
-            model_cfg.name, registration.name, registration.version
-        ),
-    });
+    let resolved = repository::resolve(
+        &model_dir,
+        &model_cfg.name,
+        config_name,
+        model_cfg.versions.as_deref(),
+        &is_model_folder,
+    )?;
 
-    Ok(ModelEntry {
-        config: model_cfg.clone(),
-        metrics: metrics.register(&model_cfg.name, 1),
-        backend: Arc::from(backend),
-        contract,
-        permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
-    })
+    let permits = Arc::new(Semaphore::new(model_cfg.queue_capacity));
+    let mut versions = std::collections::BTreeMap::new();
+    for resolved_version in resolved.versions {
+        let version = resolved_version.version;
+        // A version directory may be a symlink; like the model folder itself
+        // it must stay inside the repository.
+        let load_dir = std::fs::canonicalize(&resolved_version.load_dir).map_err(|err| {
+            Status::failed_precondition(format!(
+                "failed to resolve version {version} of model '{}': {err}",
+                model_cfg.name
+            ))
+        })?;
+        if !load_dir.starts_with(ml_backends_dir) {
+            return Err(Status::invalid_argument(
+                "model version directory must be inside the repository",
+            ));
+        }
+        let registration = match (model_cfg.backend.as_deref(), resolved.backend) {
+            // A Triton-layout model names its backend in config.pbtxt, and its
+            // files are not where the folder signatures look, so the backend
+            // is taken by name (an explicit `backend:` in nereid.yaml still
+            // wins).
+            (declared, Some(named)) => {
+                registration_named(declared.unwrap_or(named), &model_cfg.name)?
+            }
+            (declared, None) => detect_backend(&load_dir, &model_cfg.name, declared)?,
+        };
+        let contract = resolved_version.contract;
+        let backend = (registration.load)(&load_dir, model_cfg, &contract)?;
+        model_log(&format!(
+            "loaded model={} model_version={version} backend={} version={}",
+            model_cfg.name, registration.name, registration.version
+        ));
+        versions.insert(
+            version,
+            Arc::new(ModelEntry {
+                config: model_cfg.clone(),
+                version,
+                metrics: metrics.register(&model_cfg.name, version),
+                backend: Arc::from(backend),
+                contract,
+                permits: permits.clone(),
+            }),
+        );
+    }
+    Ok(LoadedModel { versions })
 }
 
 impl ModelManager {
@@ -302,6 +377,7 @@ impl ModelManager {
             validate_capacity(capacity).map_err(Status::invalid_argument)?;
         }
         let guard = self.lifecycle.clone().lock_owned().await;
+        // Every version of a model is loaded with the same settings.
         if let Ok(entry) = self.lookup(&name) {
             let conflict = if settings.device.is_some_and(|v| v != entry.config.device) {
                 Some("device")
@@ -412,18 +488,59 @@ impl ModelManager {
         &self.metrics
     }
 
-    pub fn is_configured(&self, model_name: &str) -> bool {
-        self.active.read().unwrap().entries.contains_key(model_name)
+    /// Whether the model is loaded and, for a non-empty `version`, whether
+    /// that exact version is.
+    pub fn is_ready(&self, model_name: &str, version: &str) -> bool {
+        self.active
+            .read()
+            .unwrap()
+            .entries
+            .get(model_name)
+            .is_some_and(|model| model.select(version).is_some())
     }
 
-    pub fn lookup(&self, name: &str) -> Result<Arc<ModelEntry>, Status> {
+    /// Every loaded model with its loaded versions (ascending), in load order.
+    pub fn loaded_models(&self) -> Vec<(String, Vec<u64>)> {
+        let active = self.active.read().unwrap();
+        active
+            .model_names
+            .iter()
+            .filter_map(|name| Some((name.clone(), active.entries.get(name)?.versions())))
+            .collect()
+    }
+
+    /// The loaded versions of a model, ascending; empty when it is not loaded.
+    pub fn loaded_versions(&self, name: &str) -> Vec<u64> {
         self.active
             .read()
             .unwrap()
             .entries
             .get(name)
-            .cloned()
-            .ok_or_else(|| Status::not_found(format!("model '{name}' is not loaded")))
+            .map(|model| model.versions())
+            .unwrap_or_default()
+    }
+
+    /// The latest loaded version of a model.
+    pub fn lookup(&self, name: &str) -> Result<Arc<ModelEntry>, Status> {
+        self.lookup_version(name, "")
+    }
+
+    /// The version of a model a request selects: the highest-numbered loaded
+    /// version for an empty `version`, otherwise exactly the one named.
+    /// `NotFound` when the model, or that version of it, is not loaded.
+    pub fn lookup_version(&self, name: &str, version: &str) -> Result<Arc<ModelEntry>, Status> {
+        let active = self.active.read().unwrap();
+        let model = active
+            .entries
+            .get(name)
+            .ok_or_else(|| Status::not_found(format!("model '{name}' is not loaded")))?;
+        model.select(version).cloned().ok_or_else(|| {
+            let loaded: Vec<String> = model.versions().iter().map(u64::to_string).collect();
+            Status::not_found(format!(
+                "version '{version}' of model '{name}' is not loaded (loaded: {})",
+                loaded.join(", ")
+            ))
+        })
     }
 }
 

@@ -14,7 +14,8 @@
 //! `ModelManager` — so every backend (TorchScript, ONNX, TensorFlow, Python) and
 //! both single- and multi-tensor models flow through one path. The request
 //! datatype must match the model's declared `data_type` (default `FP32`).
-//! nereid serves a single implicit model version, `"1"`.
+//! A model may be loaded in several versions; a request's version selector
+//! picks one (empty: the highest loaded), and an unversioned model is `"1"`.
 //!
 //! Every request is accounted in Triton's `nv_inference_*` Prometheus metrics
 //! (see `crate::metrics`). The KServe v2 HTTP health endpoints (`/v2/health/*`)
@@ -50,11 +51,6 @@ use crate::proto::{
 /// KServe spells 32-bit float exactly this way; it's also the default datatype
 /// for a model whose contract omits `data_type`.
 const FP32: &str = "FP32";
-
-/// nereid serves a single, implicit model version. A request may name it
-/// explicitly (`"1"`) or leave it empty; any other version is unavailable. It
-/// is also the `version` label on every Prometheus series.
-pub(crate) const MODEL_VERSION: &str = "1";
 
 /// The `RepositoryIndex` state of every nereid model. Triton's states are
 /// `READY`, `UNAVAILABLE`, `LOADING`, `UNLOADING` and `UNKNOWN`; nereid loads
@@ -210,12 +206,6 @@ fn build_input_tensors(
     Ok((tensors, batch))
 }
 
-/// Whether a requested model version is servable. nereid has no version
-/// concept, so only the implicit version `"1"` (or an empty selector) exists.
-pub(crate) fn version_available(model_version: &str) -> bool {
-    model_version.is_empty() || model_version == MODEL_VERSION
-}
-
 /// The advertised metadata shape for `spec`: a leading `-1` (variable batch)
 /// when a batch dimension is declared, followed by the declared dims.
 fn tensor_metadata(contract: &Contract, spec: &TensorSpec) -> TensorMetadata {
@@ -270,8 +260,7 @@ impl GrpcInferenceService for TritonService {
     ) -> Result<Response<ModelReadyResponse>, Status> {
         let request = request.into_inner();
         Ok(Response::new(ModelReadyResponse {
-            ready: self.model_manager.is_configured(&request.name)
-                && version_available(&request.version),
+            ready: self.model_manager.is_ready(&request.name, &request.version),
         }))
     }
 
@@ -292,14 +281,15 @@ impl GrpcInferenceService for TritonService {
     ) -> Result<Response<ModelMetadataResponse>, Status> {
         let request = request.into_inner();
         let name = request.name;
-        if !version_available(&request.version) {
-            return Err(Status::not_found(format!(
-                "model '{name}' (version '{}') is not available",
-                request.version
-            )));
-        }
-
-        let entry = self.model_manager.lookup(&name)?;
+        // The metadata describes the version the request selects (the latest
+        // when it names none) and lists every loaded version.
+        let entry = self.model_manager.lookup_version(&name, &request.version)?;
+        let versions = self
+            .model_manager
+            .loaded_versions(&name)
+            .iter()
+            .map(u64::to_string)
+            .collect();
         let contract = &entry.contract;
         let platform = entry.platform().to_string();
 
@@ -350,7 +340,7 @@ impl GrpcInferenceService for TritonService {
 
         Ok(Response::new(ModelMetadataResponse {
             name,
-            versions: vec![MODEL_VERSION.to_string()],
+            versions,
             platform,
             inputs,
             outputs,
@@ -421,8 +411,9 @@ impl GrpcInferenceService for TritonService {
         } else {
             self.model_manager.repository_models().await?
         };
-        let loaded = self.model_manager.configured_models();
-        let loaded_names: std::collections::HashSet<_> = loaded.iter().collect();
+        let loaded = self.model_manager.loaded_models();
+        let loaded_names: std::collections::HashSet<_> =
+            loaded.iter().map(|(name, _)| name).collect();
         let unloaded: Vec<_> = discovered
             .into_iter()
             .filter(|name| !loaded_names.contains(name))
@@ -431,13 +422,16 @@ impl GrpcInferenceService for TritonService {
                 ..Default::default()
             })
             .collect();
+        // One row per loaded version, as Triton lists them.
         let models = loaded
-            .into_iter()
-            .map(|name| ModelIndex {
-                name,
-                version: MODEL_VERSION.to_string(),
-                state: MODEL_STATE_READY.to_string(),
-                reason: String::new(),
+            .iter()
+            .flat_map(|(name, versions)| {
+                versions.iter().map(move |version| ModelIndex {
+                    name: name.clone(),
+                    version: version.to_string(),
+                    state: MODEL_STATE_READY.to_string(),
+                    reason: String::new(),
+                })
             })
             .chain(unloaded)
             .collect();
@@ -500,13 +494,11 @@ impl TritonService {
         if model_name.is_empty() {
             return Err(Status::invalid_argument("model_name is required"));
         }
-        if !version_available(&request.model_version) {
-            return Err(Status::not_found(format!(
-                "model '{model_name}' version '{}' is not available; nereid serves version {MODEL_VERSION}",
-                request.model_version
-            )));
-        }
-        let entry = self.model_manager.lookup(&model_name)?;
+        // Resolve the version first: the entry it yields is the one the
+        // request is validated against, executed on, and reported as.
+        let entry = self
+            .model_manager
+            .lookup_version(&model_name, &request.model_version)?;
         // From here the request is attributed to the model in the metrics:
         // every exit below is a counted success or a counted failure.
         let mut timer = entry.metrics.begin();
@@ -535,9 +527,16 @@ impl TritonService {
         let outputs = entry.infer(&model_name, inputs, timer).await?;
 
         if contract.strict_output_dtype {
-            serialize_multi(contract, &request, model_name, outputs)
+            serialize_multi(contract, &request, model_name, entry.version, outputs)
         } else {
-            serialize_single(contract, &request, model_name, outputs, expected_batch)
+            serialize_single(
+                contract,
+                &request,
+                model_name,
+                entry.version,
+                outputs,
+                expected_batch,
+            )
         }
     }
 }
@@ -550,6 +549,7 @@ fn serialize_single(
     contract: &Contract,
     request: &ModelInferRequest,
     model_name: String,
+    model_version: u64,
     mut outputs: Vec<Tensor>,
     expected_batch: Option<i64>,
 ) -> Result<ModelInferResponse, Status> {
@@ -578,7 +578,7 @@ fn serialize_single(
     })?;
     Ok(ModelInferResponse {
         model_name,
-        model_version: MODEL_VERSION.to_string(),
+        model_version: model_version.to_string(),
         id: request.id.clone(),
         parameters: Default::default(),
         outputs: vec![InferOutputTensor {
@@ -600,6 +600,7 @@ fn serialize_multi(
     contract: &Contract,
     request: &ModelInferRequest,
     model_name: String,
+    model_version: u64,
     outputs: Vec<Tensor>,
 ) -> Result<ModelInferResponse, Status> {
     if outputs.len() != contract.outputs.len() {
@@ -661,7 +662,7 @@ fn serialize_multi(
 
     Ok(ModelInferResponse {
         model_name,
-        model_version: MODEL_VERSION.to_string(),
+        model_version: model_version.to_string(),
         id: request.id.clone(),
         parameters: Default::default(),
         outputs: out_tensors,
@@ -2377,7 +2378,7 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
     // Versioning
     // ---------------------------------------------------------------------
 
-    /// The implicit version "1" and an empty selector are servable; any other
+    /// For an unversioned model, "1" and an empty selector are servable; any other
     /// version is NotFound on infer/metadata and not-ready on ModelReady.
     #[tokio::test]
     async fn model_versioning_only_version_one() {
@@ -2430,6 +2431,379 @@ with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:
             .await
             .expect_err("bad version infer");
         assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+    }
+
+    // ---------------------------------------------------------------------
+    // Model versions
+    // ---------------------------------------------------------------------
+
+    /// A Python model folder at `dir` for one version: it takes `width` floats
+    /// and answers with `width` copies of `marker`, after sleeping `sleep`
+    /// seconds. Each version gets its own width and marker, so a response
+    /// shows which version produced it and each version has its own contract.
+    fn write_version(dir: &Path, width: usize, marker: f32, sleep: f32) {
+        std::fs::create_dir_all(dir).expect("create version dir");
+        std::fs::write(dir.join("requirements.txt"), b"\n").expect("requirements");
+        std::fs::write(
+            dir.join("model_inference.textproto"),
+            format!("input_shape: [{width}]\noutput_shape: [{width}]\n"),
+        )
+        .expect("textproto");
+        std::fs::write(
+            dir.join("main.py"),
+            format!(
+                "import os, struct, sys, time\n\
+                 n = len(sys.stdin.buffer.read()) // 4\n\
+                 time.sleep({sleep})\n\
+                 with open(os.environ['NEREID_OUTPUT_PATH'], 'wb') as f:\n\
+                 \x20   f.write(('float32 ' + os.environ['NEREID_INPUT_SHAPE'] + '\\n').encode('utf-8'))\n\
+                 \x20   f.write(struct.pack('<%df' % n, *([{marker}] * n)))\n"
+            ),
+        )
+        .expect("main.py");
+    }
+
+    /// A repository with one model, `m`, in three versions: the model at the
+    /// folder root (version 1, width 2), `2/` (width 3) and `3/` (width 4).
+    /// Version `v` answers with `v.0` in every element.
+    fn versioned_repository(tag: &str, sleep: f32) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let repository = std::env::temp_dir().join(format!("nereid-versions-{tag}-{nanos}"));
+        let model = repository.join("m");
+        write_version(&model, 2, 1.0, sleep);
+        write_version(&model.join("2"), 3, 2.0, sleep);
+        write_version(&model.join("3"), 4, 3.0, sleep);
+        repository
+    }
+
+    fn versioned_config(
+        repository: &Path,
+        versions: Option<Vec<u64>>,
+        queue_capacity: usize,
+    ) -> ServerConfig {
+        ServerConfig {
+            server: ServerSection {
+                bind_addr: "127.0.0.1:0".to_string(),
+                ml_backends_path: repository.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
+                http_addr: None,
+                model_config_name: None,
+            },
+            models: vec![ModelConfig {
+                name: "m".to_string(),
+                device: ModelDevice::Cpu,
+                queue_capacity,
+                backend: None,
+                signature: None,
+                versions,
+            }],
+        }
+    }
+
+    async fn spawn_versioned(
+        repository: &Path,
+        versions: Option<Vec<u64>>,
+        queue_capacity: usize,
+    ) -> (SocketAddr, Arc<ModelManager>) {
+        let config = versioned_config(repository, versions, queue_capacity);
+        let manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
+        (serve_triton(manager.clone()).await, manager)
+    }
+
+    /// A request for `version` of `m` (empty: no selector) carrying `width`
+    /// floats.
+    fn version_request(version: &str, width: usize) -> ModelInferRequest {
+        let mut request = infer_request("m", vec![width as i64], f32_le_bytes(&vec![0.0; width]));
+        request.model_version = version.to_string();
+        request
+    }
+
+    /// The (model, version) rows a `RepositoryIndex` reports as ready.
+    async fn ready_index(
+        client: &mut GrpcInferenceServiceClient<tonic::transport::Channel>,
+    ) -> Vec<(String, String)> {
+        client
+            .repository_index(RepositoryIndexRequest {
+                repository_name: String::new(),
+                ready: true,
+            })
+            .await
+            .expect("repository_index")
+            .into_inner()
+            .models
+            .into_iter()
+            .map(|m| (m.name, m.version))
+            .collect()
+    }
+
+    /// With versions 1, 2 and 3 in the repository and no `versions` list, only
+    /// the highest is loaded: it answers unversioned requests, and the others
+    /// are reported as not loaded.
+    #[tokio::test]
+    async fn only_the_latest_version_is_loaded_by_default() {
+        let repository = versioned_repository("latest", 0.0);
+        let (addr, manager) = spawn_versioned(&repository, None, 4).await;
+        let mut client = connect(addr).await;
+
+        assert_eq!(manager.loaded_versions("m"), [3]);
+        assert_eq!(
+            ready_index(&mut client).await,
+            [("m".to_string(), "3".to_string())]
+        );
+
+        let response = client
+            .model_infer(version_request("", 4))
+            .await
+            .expect("unversioned infer")
+            .into_inner();
+        assert_eq!(response.model_version, "3", "the version that ran");
+        assert_eq!(response.raw_output_contents, vec![f32_le_bytes(&[3.0; 4])]);
+
+        let status = client
+            .model_infer(version_request("1", 2))
+            .await
+            .expect_err("version 1 is on disk but not loaded");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+        assert!(
+            status.message().contains("version '1'") && status.message().contains("not loaded"),
+            "{}",
+            status.message()
+        );
+
+        for (version, want) in [("", true), ("3", true), ("1", false), ("2", false)] {
+            let ready = client
+                .model_ready(ModelReadyRequest {
+                    name: "m".to_string(),
+                    version: version.to_string(),
+                })
+                .await
+                .expect("model_ready")
+                .into_inner()
+                .ready;
+            assert_eq!(ready, want, "version {version:?} readiness");
+        }
+
+        let _ = std::fs::remove_dir_all(&repository);
+    }
+
+    /// With `versions: [1, 2]` exactly those are served, each against its own
+    /// contract: an unversioned request runs 2, an explicit one runs the
+    /// version it names, and version 3 stays unloaded. Covers unary and
+    /// streaming inference, metadata, readiness, the index and the metrics.
+    #[tokio::test]
+    async fn listed_versions_are_served_side_by_side() {
+        let repository = versioned_repository("listed", 0.0);
+        let (addr, manager) = spawn_versioned(&repository, Some(vec![2, 1]), 4).await;
+        let mut client = connect(addr).await;
+
+        assert_eq!(manager.loaded_versions("m"), [1, 2]);
+        // What the native Checkpoint surface (which has no selector) uses.
+        assert_eq!(manager.lookup("m").expect("loaded").version, 2);
+        assert_eq!(
+            ready_index(&mut client).await,
+            [
+                ("m".to_string(), "1".to_string()),
+                ("m".to_string(), "2".to_string())
+            ]
+        );
+
+        // Unary: the selector picks the version, and the response names it.
+        for (selector, width, ran) in [("", 3, 2.0f32), ("2", 3, 2.0), ("1", 2, 1.0)] {
+            let response = client
+                .model_infer(version_request(selector, width))
+                .await
+                .unwrap_or_else(|status| panic!("version {selector:?}: {status:?}"))
+                .into_inner();
+            assert_eq!(response.model_version, (ran as u64).to_string());
+            assert_eq!(response.outputs[0].shape, vec![width as i64]);
+            assert_eq!(
+                response.raw_output_contents,
+                vec![f32_le_bytes(&vec![ran; width])],
+                "version {selector:?} output"
+            );
+        }
+
+        // The request is validated against the version it resolves to: version
+        // 1's shape is wrong for an unversioned request, which runs version 2.
+        let status = client
+            .model_infer(version_request("", 2))
+            .await
+            .expect_err("version 1's shape sent to version 2");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+
+        // Metadata describes the selected version and lists every loaded one.
+        for (selector, width) in [("", 3i64), ("2", 3), ("1", 2)] {
+            let metadata = client
+                .model_metadata(ModelMetadataRequest {
+                    name: "m".to_string(),
+                    version: selector.to_string(),
+                })
+                .await
+                .unwrap_or_else(|status| panic!("metadata {selector:?}: {status:?}"))
+                .into_inner();
+            assert_eq!(metadata.versions, ["1", "2"]);
+            assert_eq!(
+                metadata.inputs[0].shape,
+                vec![width],
+                "version {selector:?}"
+            );
+        }
+
+        // Version 3 is in the repository but was not selected.
+        let status = client
+            .model_metadata(ModelMetadataRequest {
+                name: "m".to_string(),
+                version: "3".to_string(),
+            })
+            .await
+            .expect_err("version 3 metadata");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+        assert!(
+            status.message().contains("version '3'") && status.message().contains("loaded: 1, 2"),
+            "{}",
+            status.message()
+        );
+        for (version, want) in [
+            ("", true),
+            ("1", true),
+            ("2", true),
+            ("3", false),
+            ("02", false),
+        ] {
+            let ready = client
+                .model_ready(ModelReadyRequest {
+                    name: "m".to_string(),
+                    version: version.to_string(),
+                })
+                .await
+                .expect("model_ready")
+                .into_inner()
+                .ready;
+            assert_eq!(ready, want, "version {version:?} readiness");
+        }
+
+        // Streaming: each request in the stream resolves its own version.
+        let requests = vec![
+            version_request("1", 2),
+            version_request("", 3),
+            version_request("3", 4),
+            version_request("2", 3),
+        ];
+        let mut stream = client
+            .model_stream_infer(tokio_stream::iter(requests))
+            .await
+            .expect("stream")
+            .into_inner();
+        let mut seen = Vec::new();
+        while let Some(response) = stream.message().await.expect("stream message") {
+            seen.push(match response.infer_response {
+                Some(infer) => Ok((infer.model_version, infer.raw_output_contents)),
+                None => Err(response.error_message),
+            });
+        }
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0],
+            Ok(("1".to_string(), vec![f32_le_bytes(&[1.0; 2])]))
+        );
+        assert_eq!(
+            seen[1],
+            Ok(("2".to_string(), vec![f32_le_bytes(&[2.0; 3])]))
+        );
+        let unloaded = seen[2].as_ref().expect_err("version 3 is not loaded");
+        assert!(unloaded.contains("not loaded"), "{unloaded}");
+        assert_eq!(
+            seen[3],
+            Ok(("2".to_string(), vec![f32_le_bytes(&[2.0; 3])]))
+        );
+
+        // Each version is accounted under its own `version` label: version 1
+        // served one unary and one streamed request, version 2 two and two.
+        let text = manager.metrics().render();
+        let success = |version: &str| {
+            metric(
+                &text,
+                "nv_inference_request_success",
+                &format!("model=\"m\",version=\"{version}\""),
+            )
+        };
+        assert_eq!(success("1"), 2);
+        assert_eq!(success("2"), 4);
+        assert!(!text.contains("version=\"3\""), "version 3 has no series");
+
+        let _ = std::fs::remove_dir_all(&repository);
+    }
+
+    /// `queue_capacity` bounds the model, not each version: with capacity 1,
+    /// concurrent requests to two different versions cannot both run.
+    #[tokio::test]
+    async fn versions_share_one_permit_pool() {
+        let repository = versioned_repository("permits", 1.0);
+        let (addr, _manager) = spawn_versioned(&repository, Some(vec![1, 2]), 1).await;
+
+        let to_one = async {
+            let mut client = connect(addr).await;
+            client.model_infer(version_request("1", 2)).await
+        };
+        let to_two = async {
+            let mut client = connect(addr).await;
+            client.model_infer(version_request("2", 3)).await
+        };
+        let (a, b) = tokio::join!(to_one, to_two);
+        let ok = [&a, &b].iter().filter(|r| r.is_ok()).count();
+        let exhausted = [&a, &b]
+            .iter()
+            .filter(|r| {
+                r.as_ref()
+                    .is_err_and(|status| status.code() == tonic::Code::ResourceExhausted)
+            })
+            .count();
+        assert_eq!(ok, 1, "exactly one request should run: {a:?} {b:?}");
+        assert_eq!(exhausted, 1, "the other is shed: {a:?} {b:?}");
+
+        let _ = std::fs::remove_dir_all(&repository);
+    }
+
+    /// A listed version that is missing, or that cannot be loaded, fails the
+    /// whole model rather than serving the versions that did load.
+    #[test]
+    fn a_selected_version_that_cannot_load_fails_startup() {
+        let repository = versioned_repository("broken", 0.0);
+        let build = |versions: Vec<u64>| {
+            ModelManager::from_config(
+                &versioned_config(&repository, Some(versions), 1),
+                std::path::Path::new("nereid.yaml"),
+            )
+            .map(|_| ())
+        };
+
+        let status = build(vec![3, 4]).expect_err("version 4 is not in the repository");
+        assert!(
+            status.message().contains("version 4"),
+            "{}",
+            status.message()
+        );
+
+        // Version 2's contract no longer declares the output a Python model
+        // needs, so loading it fails even though version 3 is fine.
+        std::fs::write(
+            repository
+                .join("m")
+                .join("2")
+                .join("model_inference.textproto"),
+            "input_shape: [3]\n",
+        )
+        .expect("break version 2");
+        let status = build(vec![2, 3]).expect_err("version 2 cannot load");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+
+        let _ = std::fs::remove_dir_all(&repository);
     }
 
     // ---------------------------------------------------------------------

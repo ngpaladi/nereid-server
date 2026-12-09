@@ -11,8 +11,9 @@
 //!   server is a ready server — the same answer the gRPC `ServerLive` and
 //!   `ServerReady` RPCs give.
 //! - `GET /v2/models/{name}/ready` and `GET /v2/models/{name}/versions/{version}/ready`
-//!   — the per-model readiness probe: `200` for a configured model (and its
-//!   single version, `"1"`), else `400`, as Triton answers.
+//!   — the per-model readiness probe: `200` for a loaded model (and, when a
+//!   version is named, that loaded version of it), else `400`, as Triton
+//!   answers.
 //!
 //! HTTP/1.1 via axum, which is already compiled in as tonic's router. Nothing
 //! here does inference: the HTTP/REST `/v2` inference mirror remains deferred.
@@ -31,7 +32,6 @@ use tokio::net::TcpListener;
 
 use crate::backend::ModelManager;
 use crate::metrics::TEXT_FORMAT;
-use crate::triton::version_available;
 
 /// The routes above, over the shared `ModelManager`.
 pub fn router(model_manager: Arc<ModelManager>) -> Router {
@@ -194,7 +194,7 @@ async fn model_version_ready(
 /// The KServe v2 readiness answer for a model (and optional version): `200`
 /// when it is served, `400` when not — the code Triton returns.
 fn readiness(manager: &ModelManager, name: &str, version: &str) -> StatusCode {
-    if manager.is_configured(name) && version_available(version) {
+    if manager.is_ready(name, version) {
         StatusCode::OK
     } else {
         StatusCode::BAD_REQUEST
@@ -291,8 +291,9 @@ mod tests {
     }
 
     /// The KServe v2 health endpoints a Kubernetes probe is pointed at: live
-    /// and ready answer 200 for a running server; a configured model (and its
-    /// version "1") is ready, anything else is 400.
+    /// and ready answer 200 for a running server; a configured model (and a
+    /// loaded version of it — here the unversioned model's "1") is ready,
+    /// anything else is 400.
     #[tokio::test]
     async fn kserve_health_endpoints() {
         let (addr, _manager) = spawn_http().await;
