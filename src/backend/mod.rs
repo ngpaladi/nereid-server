@@ -411,6 +411,10 @@ impl ModelManager {
         &self.metrics
     }
 
+    pub fn is_ready(&self) -> bool {
+        !self.active.read().unwrap().entries.is_empty()
+    }
+
     pub fn is_configured(&self, model_name: &str) -> bool {
         self.active.read().unwrap().entries.contains_key(model_name)
     }

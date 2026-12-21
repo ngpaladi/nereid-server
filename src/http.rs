@@ -4,12 +4,8 @@
 //! - `GET /metrics` — Triton's inference request metrics for Prometheus (see
 //!   `crate::metrics`).
 //! - `GET /v2/health/live`, `GET /v2/health/ready` — the KServe v2 HTTP health
-//!   endpoints, so a Kubernetes liveness/readiness probe can be pointed at
-//!   nereid exactly as it would be at Triton. Both answer `200` with an empty
-//!   body once the server is up: nereid loads every configured model before it
-//!   starts listening (a model that fails to load fails startup), so a running
-//!   server is a ready server — the same answer the gRPC `ServerLive` and
-//!   `ServerReady` RPCs give.
+//!   probes. Liveness returns 200 while the server is running. Readiness
+//!   returns 200 with at least one active model and 503 otherwise.
 //! - `GET /v2/models/{name}/ready` and `GET /v2/models/{name}/versions/{version}/ready`
 //!   — the per-model readiness probe: `200` for a configured model (and its
 //!   single version, `"1"`), else `400`, as Triton answers.
@@ -174,8 +170,12 @@ async fn live() -> StatusCode {
     StatusCode::OK
 }
 
-async fn ready() -> StatusCode {
-    StatusCode::OK
+async fn ready(State(manager): State<Arc<ModelManager>>) -> StatusCode {
+    if manager.is_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
 }
 
 async fn model_ready(
@@ -223,7 +223,7 @@ mod tests {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
-                enable_runtime_model_control: false,
+                enable_runtime_model_control: true,
                 http_addr: None,
             },
             models: vec![ModelConfig {
@@ -290,12 +290,9 @@ mod tests {
         assert_eq!(status, "HTTP/1.1 404 Not Found");
     }
 
-    /// The KServe v2 health endpoints a Kubernetes probe is pointed at: live
-    /// and ready answer 200 for a running server; a configured model (and its
-    /// version "1") is ready, anything else is 400.
     #[tokio::test]
     async fn kserve_health_endpoints() {
-        let (addr, _manager) = spawn_http().await;
+        let (addr, manager) = spawn_http().await;
 
         for path in ["/v2/health/live", "/v2/health/ready"] {
             let (status, _, body) = http_get(addr, path).await;
@@ -317,5 +314,12 @@ mod tests {
             let (status, _, _) = http_get(addr, path).await;
             assert_eq!(status, "HTTP/1.1 400 Bad Request", "{path}");
         }
+
+        manager.unload("model3").await.unwrap();
+        assert_eq!(http_get(addr, "/v2/health/live").await.0, "HTTP/1.1 200 OK");
+        assert_eq!(
+            http_get(addr, "/v2/health/ready").await.0,
+            "HTTP/1.1 503 Service Unavailable"
+        );
     }
 }

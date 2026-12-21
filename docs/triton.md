@@ -48,7 +48,7 @@ Kubernetes probes speak HTTP, not gRPC, so the KServe v2 health endpoints are se
 
 | Endpoint | Answer |
 |---|---|
-| `GET /v2/health/live` | `200` once the server is up. |
+| `GET /v2/health/live` | `200` with at least one active model, otherwise `503`. gRPC `ServerReady` reports the same condition. |
 | `GET /v2/health/ready` | `200` once the server is up. nereid loads every configured model before it listens and fails startup otherwise, so a running server is a ready one — the same answer gRPC `ServerReady` gives. |
 | `GET /v2/models/{name}/ready` | `200` for an active model, else `400` (Triton's code). |
 | `GET /v2/models/{name}/versions/{version}/ready` | As above, for the single version `1`. |

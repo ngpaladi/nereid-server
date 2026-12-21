@@ -78,7 +78,7 @@ python scripts/triton_compat_check.py --url 127.0.0.1:50051 \
   metrics for every inference request (both `Checkpoint` and KServe v2 `ModelInfer`), under
   Triton's `nv_inference_*` names and labels — see [Prometheus metrics](#prometheus-metrics) —
   and the KServe v2 health endpoints for Kubernetes probes: `/v2/health/live`,
-  `/v2/health/ready` (`200` once up; every model is loaded before the server listens), and
+  `/v2/health/ready` (`200` with at least one active model, otherwise `503`), and
   `/v2/models/<name>/ready` (`200` for an active model, else `400`).
 
 ## Prometheus metrics

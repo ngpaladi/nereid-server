@@ -261,7 +261,9 @@ impl GrpcInferenceService for TritonService {
         &self,
         _request: Request<ServerReadyRequest>,
     ) -> Result<Response<ServerReadyResponse>, Status> {
-        Ok(Response::new(ServerReadyResponse { ready: true }))
+        Ok(Response::new(ServerReadyResponse {
+            ready: self.model_manager.is_ready(),
+        }))
     }
 
     async fn model_ready(
@@ -1602,6 +1604,17 @@ mod triton_e2e_tests {
     #[tokio::test]
     async fn repository_lifecycle_across_transports() {
         use crate::proto::{ModelRepositoryParameter, model_repository_parameter::ParameterChoice};
+
+        async fn server_ready(
+            grpc: &mut GrpcInferenceServiceClient<tonic::transport::Channel>,
+        ) -> bool {
+            grpc.server_ready(ServerReadyRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .ready
+        }
+
         let root = fixtures_dir();
         let path =
             std::env::temp_dir().join(format!("nereid-lifecycle-{}.yaml", std::process::id()));
@@ -1696,6 +1709,37 @@ mod triton_e2e_tests {
         assert!(post(http, "load", body).await.starts_with("HTTP/1.1 409"));
         assert!(post(http, "unload", body).await.starts_with("HTTP/1.1 400"));
         assert!(post(http, "unload", "").await.starts_with("HTTP/1.1 200"));
+
+        // Only the startup model remains. A failed load must leave the server live but unready.
+        assert!(server_ready(&mut grpc).await);
+        grpc.repository_model_unload(RepositoryModelUnloadRequest {
+            model_name: "multi".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!server_ready(&mut grpc).await);
+        let missing = RepositoryModelLoadRequest {
+            model_name: "missing-model".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            grpc.repository_model_load(missing)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+        assert!(
+            grpc.server_live(ServerLiveRequest {})
+                .await
+                .unwrap()
+                .into_inner()
+                .live
+        );
+        assert!(!server_ready(&mut grpc).await);
+        assert!(post(http, "load", body).await.starts_with("HTTP/1.1 200"));
+        assert!(server_ready(&mut grpc).await);
         std::fs::remove_file(path).unwrap();
     }
 

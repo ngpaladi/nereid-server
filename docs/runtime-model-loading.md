@@ -56,6 +56,10 @@ HTTP load accepts an empty body, `{}`, or a body such as `{"parameters":{"device
 
 A failed preparation leaves the model inactive. If a client disconnects during preparation, the server can still finish loading it. Check readiness or repeat the operation to establish the desired state.
 
+## Unload the last model
+
+With no active models, HTTP `/v2/health/ready` returns 503 and gRPC `ServerReady` returns false. Liveness stays healthy and the server still accepts load requests. A successful load restores readiness. A failed load leaves the server unready. If your load balancer removes unready instances, keep a direct management route available for recovery.
+
 ## Replace or retire a model
 
 Stage each revision in a separate directory inside the repository. Use a model-name symlink and atomically replace that link with one pointing to the new revision. Unload the active name and load it again to read the new artifacts and contract. Keep the old directory until its admitted requests finish, since backends such as Python open files during execution.
