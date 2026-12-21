@@ -361,31 +361,42 @@ impl ModelManager {
 
     /// Discover repository directories, including in-repository symlinks accepted by load.
     pub async fn repository_models(&self) -> Result<Vec<String>, Status> {
+        fn is_model_dir(root: &Path, entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+            let kind = entry.file_type()?;
+            if !kind.is_symlink() {
+                return Ok(kind.is_dir());
+            }
+            let target = entry.path().canonicalize()?;
+            Ok(target != root && target.starts_with(root) && target.metadata()?.is_dir())
+        }
+
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
             let mut names = Vec::new();
             for entry in std::fs::read_dir(&root)? {
-                let entry = entry?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        eprintln!(
+                            "[nereid-server] warning: skipping unreadable entry in {root:?}: {err}"
+                        );
+                        continue;
+                    }
+                };
                 let Ok(name) = entry.file_name().into_string() else {
                     continue;
                 };
                 if validate_name(&name).is_err() {
                     continue;
                 }
-                let kind = entry.file_type()?;
-                if kind.is_symlink() {
-                    let target = match entry.path().canonicalize() {
-                        Ok(path) => path,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => return Err(err),
-                    };
-                    if target == root || !target.starts_with(&root) || !target.is_dir() {
-                        continue;
-                    }
-                } else if !kind.is_dir() {
-                    continue;
+                match is_model_dir(&root, &entry) {
+                    Ok(true) => names.push(name),
+                    Ok(false) => {}
+                    Err(err) => eprintln!(
+                        "[nereid-server] warning: skipping repository entry {:?}: {err}",
+                        entry.path()
+                    ),
                 }
-                names.push(name);
             }
             names.sort_unstable();
             Ok(names)
@@ -834,6 +845,39 @@ mod tests {
         let path = std::env::temp_dir().join(format!("nereid-detect-{prefix}-{nanos}"));
         fs::create_dir_all(&path).expect("create temp dir");
         path
+    }
+
+    #[cfg(all(unix, feature = "torch"))]
+    #[tokio::test]
+    async fn repository_scan_skips_bad_links_but_reports_missing_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("repository");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ml-backends/model3");
+        let model = root.join("model3");
+        fs::create_dir(&model).unwrap();
+        for file in ["mlp.pt", "model_inference.textproto"] {
+            fs::copy(fixture.join(file), model.join(file)).unwrap();
+        }
+        symlink("model3", root.join("alias")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        symlink("..", root.join("outside")).unwrap();
+        let path = root.join("nereid.yaml");
+        fs::write(&path, format!(
+            "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: model3}}]",
+            root.display()
+        )).unwrap();
+        let config = crate::config::load_server_config(&path).unwrap();
+        let manager = super::ModelManager::from_config(&config, &path).unwrap();
+        let listing = manager.repository_models().await;
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(listing.unwrap(), ["alias", "model3"]);
+        assert_eq!(
+            manager.repository_models().await.unwrap_err().code(),
+            tonic::Code::Internal
+        );
     }
 
     #[cfg(feature = "torch")]

@@ -31,7 +31,9 @@ For the HTTP and gRPC commands, parameters, and retry semantics, see [Runtime mo
   `TritonService`, for one, uses it to learn which models a server offers). nereid answers with
   loaded models first, in load order, each at version `"1"` and state `READY`. By default,
   unloaded model directories follow in alphabetical order with only their name populated.
-  Setting `ready: true` returns only the loaded entries. nereid serves exactly one model repository,
+  The scan skips unreadable entries and broken symlinks with a warning. If the repository
+  root cannot be opened, the unfiltered request returns `INTERNAL`.
+  Setting `ready: true` skips the directory scan and returns only the loaded entries. nereid serves exactly one model repository,
   named after `server.ml_backends_path` as written in `nereid.yaml`; a request may leave
   `repository_name` empty or name that repository, and any other name is rejected with
   `NOT_FOUND`.
