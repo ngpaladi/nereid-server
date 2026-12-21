@@ -8,6 +8,9 @@ server:
   # Triton's convention. Omit the key to serve no HTTP.
   http_addr: "[::1]:8002"
 
+  # Enable HTTP and gRPC load/unload only on trusted listeners. Requires a restart.
+  enable_runtime_model_control: false
+
   # This folder must exist in the project root and contain all ML model folders.
   ml_backends_path: "ml-backends"
 

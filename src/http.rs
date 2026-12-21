@@ -115,6 +115,7 @@ fn lifecycle_response(
         Err(status) => {
             let code = match status.code() {
                 tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
                 tonic::Code::NotFound => StatusCode::NOT_FOUND,
                 tonic::Code::FailedPrecondition => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -222,6 +223,7 @@ mod tests {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
+                enable_runtime_model_control: false,
                 http_addr: None,
             },
             models: vec![ModelConfig {

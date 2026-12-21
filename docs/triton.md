@@ -19,6 +19,7 @@ against any other server's model-repository layout.
 
 `ServerLive`, `ServerReady`, `ModelReady`, `ServerMetadata`, `ModelMetadata`, unary `ModelInfer`,
 streaming `ModelStreamInfer`, `RepositoryIndex`, `RepositoryModelLoad`, and `RepositoryModelUnload`.
+Load and unload require `server.enable_runtime_model_control: true` at startup. Discovery remains available by default.
 For the HTTP and gRPC commands, parameters, and retry semantics, see [Runtime model loading](runtime-model-loading.md).
 
 - **Datatypes** are the KServe fixed-width kinds: `FP16/32/64`, `INT8/16/32/64`, `UINT8`, `BOOL`,

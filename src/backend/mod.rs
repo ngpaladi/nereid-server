@@ -144,6 +144,7 @@ pub struct ModelManager {
     repository_name: String,
     root: PathBuf,
     yaml_path: PathBuf,
+    runtime_model_control: bool,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     active: std::sync::RwLock<ActiveModels>,
     /// Per-model Prometheus counters, shared with the `/metrics` endpoint.
@@ -262,6 +263,7 @@ impl ModelManager {
             root: ml_backends_dir,
             yaml_path: std::path::absolute(yaml_path)
                 .map_err(|err| Status::internal(err.to_string()))?,
+            runtime_model_control: config.server.enable_runtime_model_control,
             lifecycle: Default::default(),
             repository_name: config.server.ml_backends_path.clone(),
             active: std::sync::RwLock::new(ActiveModels {
@@ -272,11 +274,21 @@ impl ModelManager {
         })
     }
 
+    fn require_runtime_model_control(&self) -> Result<(), Status> {
+        if !self.runtime_model_control {
+            return Err(Status::permission_denied(
+                "runtime model control is disabled",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn load(
         self: &Arc<Self>,
         name: String,
         settings: ModelSettings,
     ) -> Result<(), Status> {
+        self.require_runtime_model_control()?;
         validate_name(&name)?;
         if let Some(capacity) = settings.queue_capacity {
             validate_capacity(capacity).map_err(Status::invalid_argument)?;
@@ -325,6 +337,7 @@ impl ModelManager {
     }
 
     pub async fn unload(&self, name: &str) -> Result<(), Status> {
+        self.require_runtime_model_control()?;
         validate_name(name)?;
         let _guard = self.lifecycle.lock().await;
         let removed = {
@@ -831,7 +844,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ml-backends");
         let path = dir.join("nereid.yaml");
         let yaml = format!(
-            "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: model3}}]",
+            "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}', enable_runtime_model_control: true}}\nmodels: [{{name: model3}}]",
             root.display()
         );
         fs::write(&path, &yaml).unwrap();

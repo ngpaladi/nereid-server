@@ -742,6 +742,7 @@ mod triton_e2e_tests {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends.to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
+                enable_runtime_model_control: false,
                 http_addr: None,
             },
             models: vec![ModelConfig {
@@ -957,6 +958,7 @@ mod triton_e2e_tests {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
+                enable_runtime_model_control: false,
                 http_addr: None,
             },
             models: ["multi", "model3"]
@@ -1238,6 +1240,7 @@ mod triton_e2e_tests {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
+                enable_runtime_model_control: false,
                 http_addr: None,
             },
             models: vec![ModelConfig {
@@ -1387,6 +1390,7 @@ mod triton_e2e_tests {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: fixtures_dir().to_string_lossy().into_owned(),
                 model_defaults: Default::default(),
+                enable_runtime_model_control: false,
                 http_addr: None,
             },
             models: vec![ModelConfig {
@@ -1533,28 +1537,75 @@ mod triton_e2e_tests {
         }
     }
 
+    async fn post(addr: SocketAddr, operation: &str, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let path = format!("/v2/repository/models/model3/{operation}");
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).await.unwrap();
+        reply
+    }
+
+    #[tokio::test]
+    async fn repository_control_disabled_by_default() {
+        let config: ServerConfig = serde_yaml::from_str(&format!(
+            "server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: model3}}]",
+            fixtures_dir().display()
+        )).unwrap();
+        let manager =
+            Arc::new(ModelManager::from_config(&config, Path::new("nereid.yaml")).unwrap());
+        let mut grpc = connect(serve_triton(manager.clone()).await).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = listener.local_addr().unwrap();
+        tokio::spawn(crate::http::serve_on(listener, manager));
+
+        for operation in ["unload", "load"] {
+            assert!(post(http, operation, "").await.starts_with("HTTP/1.1 403"));
+        }
+        let load = RepositoryModelLoadRequest {
+            model_name: "multi".into(),
+            ..Default::default()
+        };
+        let unload = RepositoryModelUnloadRequest {
+            model_name: "model3".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            grpc.repository_model_load(load).await.unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            grpc.repository_model_unload(unload)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let index = grpc
+            .repository_index(RepositoryIndexRequest {
+                ready: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(index.models.len(), 1);
+        assert_eq!(index.models[0].name, "model3");
+    }
+
     #[tokio::test]
     async fn repository_lifecycle_across_transports() {
         use crate::proto::{ModelRepositoryParameter, model_repository_parameter::ParameterChoice};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn post(addr: SocketAddr, operation: &str, body: &str) -> String {
-            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let path = format!("/v2/repository/models/model3/{operation}");
-            let request = format!(
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut reply = String::new();
-            socket.read_to_string(&mut reply).await.unwrap();
-            reply
-        }
-
         let root = fixtures_dir();
         let path =
             std::env::temp_dir().join(format!("nereid-lifecycle-{}.yaml", std::process::id()));
-        std::fs::write(&path, format!("server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: multi}}]",root.display())).unwrap();
+        std::fs::write(&path, format!("server: {{bind_addr: 'localhost:1', ml_backends_path: '{}', enable_runtime_model_control: true}}\nmodels: [{{name: multi}}]",root.display())).unwrap();
         let config = crate::config::load_server_config(&path).unwrap();
         let manager = Arc::new(ModelManager::from_config(&config, &path).unwrap());
         let mut grpc = connect(serve_triton(manager.clone()).await).await;

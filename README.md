@@ -44,7 +44,7 @@ servable:
 
 The request datatype must match the model's declared `data_type` (default `FP32`). nereid
 serves a single implicit model version, `"1"`. **Not implemented (deferred):** Rust
-`UINT16/32/64` and `BYTES`; the HTTP/REST `/v2` mirror and the model load/unload, config and
+`UINT16/32/64` and `BYTES`; the full HTTP/REST `/v2` mirror and the model config and
 statistics RPCs.
 
 ### Verifying compatibility
@@ -308,6 +308,8 @@ It is required because the server uses it to:
 - choose the server bind address (`server.bind_addr`)
 - optionally serve HTTP — Prometheus `/metrics` and `/v2/health/*` probes (`server.http_addr`; omitted = off)
 - find model folders (`server.ml_backends_path`)
+
+Set `server.enable_runtime_model_control: true` at startup to allow HTTP and gRPC model load and unload requests. This defaults to `false`. Enable it only on trusted networks.
 
 Listener addresses and the repository root are fixed at startup. Loading an inactive name rereads the YAML defaults and matching model entry, even when the model was staged after startup. For each of `device` and `queue_capacity`, an explicit load parameter takes precedence over the model entry, then `server.model_defaults`, then the built-in values of `cpu` and `1`. Either field may be omitted. Capacity must be a positive integer. Request overrides last until unload. Restart loads only the YAML list. See [Runtime model loading](docs/runtime-model-loading.md).
 

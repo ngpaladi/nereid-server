@@ -1,5 +1,7 @@
 # Load and unload a model at runtime
 
+Set `server.enable_runtime_model_control: true` in `nereid.yaml` and restart the server. The default is `false`. Startup loading, discovery and inference work with either setting. Anyone who can reach an enabled listener can load or unload models, so restrict access to trusted clients.
+
 Stage the complete model directory under `server.ml_backends_path`. Use its directory name in requests. The Triton gRPC listener on `server.bind_addr` and the optional plain HTTP listener on `server.http_addr` both accept load and unload operations.
 
 ## Try it with pymul
@@ -10,6 +12,7 @@ From the checkout root, use a Python-enabled server with the following example `
 server:
   bind_addr: "127.0.0.1:50051"
   http_addr: "127.0.0.1:8002"
+  enable_runtime_model_control: true
   ml_backends_path: "ml-backends"
 models:
   - name: pyaddint
@@ -46,6 +49,7 @@ HTTP load accepts an empty body, `{}`, or a body such as `{"parameters":{"device
 |---|---|---|
 | 200 | OK | The requested state was reached. Repeating unload or repeating load with matching or omitted settings succeeds. |
 | 400 | InvalidArgument | Correct the model name, malformed body, unsupported field, or parameter type or value. |
+| 403 | PermissionDenied | Runtime model control is disabled. Check the startup configuration. |
 | 404 | NotFound | Check the repository selector and confirm the model directory exists under the served root. |
 | 409 | FailedPrecondition | For a settings conflict, unload first and then load with the new settings. For preparation errors, fix the configuration, backend or artifacts and retry. |
 | 500 | Internal | Inspect server logs and check the ready index before retrying. |

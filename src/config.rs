@@ -94,6 +94,9 @@ impl From<RawServerConfig> for ServerConfig {
 pub struct ServerSection {
     #[serde(default)]
     pub model_defaults: ModelSettings,
+    /// Allow HTTP and gRPC load/unload operations. Fixed at startup.
+    #[serde(default)]
+    pub enable_runtime_model_control: bool,
     pub bind_addr: String,
     pub ml_backends_path: String,
     /// The plain-HTTP address: Prometheus `GET /metrics` and the KServe v2
