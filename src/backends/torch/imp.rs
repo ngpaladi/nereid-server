@@ -26,9 +26,17 @@ impl TorchBackend {
     ) -> Result<(Box<dyn Backend>, Contract), Status> {
         let pt_file = find_exactly_one_pt_model_file(model_dir)?;
         let device = to_tch_device(model_cfg.device)?;
-        let module = CModule::load_on_device(&pt_file, device).map_err(|err| {
+        let mut module = CModule::load_on_device(&pt_file, device).map_err(|err| {
             Status::failed_precondition(format!(
                 "failed to load .pt model for '{}': {err}",
+                model_cfg.name
+            ))
+        })?;
+        // TorchScript modules keep the train/eval flag they were saved with;
+        // serve them in eval mode so dropout and batch norm act as inference.
+        module.f_set_eval().map_err(|err| {
+            Status::failed_precondition(format!(
+                "failed to set .pt model '{}' to eval mode: {err}",
                 model_cfg.name
             ))
         })?;
@@ -287,10 +295,19 @@ fn tensor_to_bytes(tensor: &Tensor) -> Result<TensorOutput, tch::TchError> {
     Ok((shape, bytes, dtype))
 }
 
-/// Run the model's forward pass over `inputs` (positionally). The model may
-/// return a single tensor or a tuple; each output is serialized to bytes.
-/// Run the model and return its output tensors, still on the model's device.
+/// Run the model's forward pass over `inputs` (positionally) and return its
+/// output tensors, still on the model's device. The model may return a single
+/// tensor or a tuple of tensors.
+///
+/// The pass runs with gradient tracking off. libtorch records an autograd
+/// graph by default whenever a parameter requires grad (as TorchScript
+/// parameters do unless frozen), which keeps every intermediate activation
+/// alive until the outputs are dropped: device memory then scales with the
+/// whole forward pass instead of its widest layer. Grad mode is thread-local
+/// and `infer` runs on whichever blocking-pool thread is free, so it is
+/// disabled here on every call rather than once at load.
 fn run_forward_pass(model: &CModule, inputs: &[IValue]) -> Result<Vec<Tensor>, tch::TchError> {
+    let _no_grad = tch::no_grad_guard();
     match model.forward_is(inputs)? {
         IValue::Tensor(tensor) => Ok(vec![tensor]),
         IValue::Tuple(items) => {
@@ -346,6 +363,24 @@ mod tests {
         assert!(find_exactly_one_pt_model_file(&multiple).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A served forward pass must not record an autograd graph: if it does,
+    /// every intermediate activation stays alive until the outputs drop, and
+    /// GPU memory use grows with batch size far beyond what inference needs.
+    #[test]
+    fn forward_pass_records_no_autograd_graph() {
+        let pt = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ml-backends/model3/mlp.pt");
+        let module = tch::CModule::load(&pt).expect("load model3");
+        let input = tch::Tensor::zeros([2, 16], (tch::Kind::Float, tch::Device::Cpu));
+        let outputs =
+            super::run_forward_pass(&module, &[tch::IValue::Tensor(input)]).expect("forward pass");
+        for output in &outputs {
+            assert!(
+                !output.requires_grad(),
+                "forward output is attached to an autograd graph"
+            );
+        }
     }
 
     #[test]
